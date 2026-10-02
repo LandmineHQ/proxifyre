@@ -10,6 +10,10 @@
 UU 的该路径使用 Windows Filtering Platform (WFP)。ProxiFyre 从 WPF 界面应用
 兼容补丁，不修改已安装 DLL 的磁盘内容，也不修改其 Authenticode 签名。
 
+UU 策略分为两个独立层次。进程资格层决定某个可执行文件是否可以使用 UU
+加速；流策略层再决定已经具备资格的进程是否可以为某个具体目标使用加速。
+兼容补丁只修改第二层。
+
 ## 组件
 
 | 组件 | 职责 |
@@ -28,9 +32,12 @@ UU 界面是 32 位进程。加速开始时，`local_proxy.dll` 被加载到 UU 
 1. `uu.exe` 选择目标应用并启动本地代理运行时。
 2. `start_local_proxy` 加载 UU 策略并创建本地策略状态。
 3. `local_proxy.dll` 解析进程、域名、IP、端口、协议和路由配置。
-4. 每个流首先检查进程 ACL。兼容补丁不会让无关进程变为可加速进程。
-5. 进程 ACL 接受该流后，TCP 和 UDP 路径再检查进程域名限制、目标规则、
-   封禁列表、浏览器 QUIC 策略和代理选择。
+4. 每个流首先评估进程资格层（`[proxy-acl]`）。它会把流所属进程与游戏名、
+   模糊游戏名、发布者、发布者 ID、进程签名以及配置的加速选择条件进行比对。
+   兼容补丁不会让无关进程变为可加速进程。
+5. 只有进程层接受该流后，TCP 和 UDP 路径才评估流策略：进程域名限制、
+   `ip_port_hijack` 目标匹配、目标封禁列表、浏览器 QUIC 策略和 UDP
+   流量规则。之后该流继续进入代理选择。
 6. `local_proxy.dll` 将选定的运行时值写入
    `HKLM\SYSTEM\CurrentControlSet\Services\uuwfp\Parameters`。
 7. 同一模块通过控制 IOCTL 配置 `uuwfp.sys`：
@@ -48,23 +55,66 @@ UU 界面是 32 位进程。加速开始时，`local_proxy.dll` 被加载到 UU 
 `uuwfp.sys` 接收进程和端点状态，但不接收或解析域名。域名和目标策略判断在
 `local_proxy.dll` 中完成，然后再配置驱动。
 
+## 策略模型
+
+UU 分两层评估加速策略。兼容补丁只修改第二层。
+
+| 层次 | 决定内容 | 输入 | 是否被修补 |
+| --- | --- | --- | --- |
+| 进程资格 / ProxyAcl | 某个进程是否可以使用 UU 加速。 | 游戏白名单、游戏名、模糊游戏名、发布者、模糊发布者、进程签名、`tcp_whitelists`、`udp_whitelists`。 | 否 |
+| 流策略 | 已经具备资格的进程是否可以为某个具体目标使用加速。 | `process_domain_restriction`、`ip_port_hijack`、`banlist`、`block_browser_quic` 与 `browser_processes`、`game_main_traffic_rules`。 | 是，即下文七个返回值点。 |
+
+### 进程资格 / ProxyAcl
+
+进程层判断流所属进程是否属于所选应用或游戏。它会比对可执行文件名、模糊名称
+模式、发布者名称、UWP 发布者 ID 和进程签名。`tcp_whitelists` 与
+`udp_whitelists` 用于扩展具备资格的进程集合。
+
+该层在七个被修补函数之前执行。即使后续流检查被中和，兼容补丁也不会让无关
+进程获得加速资格。
+
+### 流策略
+
+进程层接受该流后，TCP 和 UDP 路径才判断目标本身是否加速。流策略使用：
+
+- `process_domain_restriction`：所选进程与域名的组合；
+- `ip_port_hijack`：目标 IP、端口、域名正则和 hijack 目标匹配；
+- `banlist`：不应被加速的目标 IP/端口条目；
+- `block_browser_quic` 与 `browser_processes`：浏览器 QUIC 处理；
+- `game_main_traffic_rules`：UDP 端口范围和 IP 网段规则。
+
+`driver_tcp_sync_whitelist` 也会被 UU 加载，但它属于驱动侧 TCP SYN 路径，
+不属于七个被修补的流检查，因此仍然生效。
+
 ## 策略变量
 
-兼容补丁保留原有策略对象，只修改拒绝检查的返回值。涉及的主要值如下：
+兼容补丁保留原有策略对象，只修改下列检查的返回值。该路径涉及的值如下：
 
-| 值 | 用途 |
-| --- | --- |
-| `process_domain_restriction` | 控制进程与域名限制路径。被修补的函数对该检查返回中性结果。 |
-| `tcp_whitelists` | 本地代理策略使用的 TCP 加速选择条件。 |
-| `udp_whitelists` | 本地代理策略使用的 UDP 加速选择条件。 |
-| `ip_port_hijack` | 流被选中时使用的目标 IP/端口路由或改写策略。 |
-| `proxy_pid` | 已选择的本地代理进程 PID。 |
-| `proxy_name` | 与本地代理关联的可执行文件或进程名。 |
-| `proxy_ip` | 传递给 `uuwfp.sys` 的远端代理地址。 |
-| `proxy_port` | 传递给 `uuwfp.sys` 的远端代理端口。 |
-| `u_on` | 通过服务参数写入的本地代理启用状态。 |
-| `i_on` | 通过服务参数写入的 IP 流启用状态。 |
-| `t_s_on` | 通过服务参数写入的 TCP SYN 处理状态。 |
+| 值 | 使用方 | 用途 | 补丁交互 |
+| --- | --- | --- | --- |
+| `process_domain_restriction` | TCP/UDP 进程域名检查 | 与所选进程关联的域名规则。 | 被修补函数报告无限制。 |
+| `tcp_whitelists` | 进程资格 / ProxyAcl | TCP 加速选择条件。 | 保留。 |
+| `udp_whitelists` | 进程资格 / ProxyAcl | UDP 加速选择条件。 | 保留。 |
+| `ip_port_hijack` | 目标 / ProxyAcl 匹配 | 域名正则或 IP/mask 规则，含端口范围和 hijack 目标元数据（`hijack_ip`、`hijack_port`、`xor_key`）。 | 所有目标都被视为匹配。 |
+| `banlist` | TCP 与 UDP 目标封禁检查 | 按端口索引的目标 IP 段。 | 封禁检查报告无匹配。 |
+| `block_browser_quic` | 浏览器 QUIC 检查 | 启用或关闭浏览器 QUIC 阻断。 | 检查报告不阻断。 |
+| `browser_processes` | 浏览器 QUIC 检查 | 被视为浏览器的进程名。 | 保留；在评估结果前该检查已被短路。 |
+| `game_main_traffic_rules` | UDP 目标/端口封锁规则 | 端口范围、带前缀长度的 IP 网段，以及每条规则的允许/阻止标志。 | 封锁规则报告无匹配。 |
+| `driver_tcp_sync_whitelist` | 驱动 TCP SYN 路径 | UU 驱动路径使用的 TCP SYN 白名单。 | 保留，未修补。 |
+| `proxy_pid` | 代理选择 | 已选择的本地代理进程 PID。 | 保留。 |
+| `proxy_name` | 代理选择 | 与所选代理关联的可执行文件或进程名。 | 保留。 |
+| `proxy_ip` | 驱动配置 | 传递给 `uuwfp.sys` 的远端代理地址。 | 保留。 |
+| `proxy_port` | 驱动配置 | 传递给 `uuwfp.sys` 的远端代理端口。 | 保留。 |
+| `u_on` | 服务参数 | UU 本地代理启用标志。 | 保留。 |
+| `i_on` | 服务参数 | IP/接口策略启用标志。 | 保留。 |
+| `t_s_on` | 服务参数 | TCP SYN 处理标志。 | 保留。 |
+| `update_sni_ext_port` | SNI 扩展路由 | SNI 扩展路径使用的辅助端口。 | 保留。 |
+| `netask_port` | 辅助路由 | netask 路径使用的端口。 | 保留。 |
+| `region_lock_config` | 区域锁定路径 | 区域锁定检查使用的规则。 | 保留。 |
+| `pattern_rule` | UDP 模式路径 | 区域锁定和模式检查使用的 UDP 模式规则。 | 保留。 |
+
+规则列表由 UU 配置或其后台提供。DLL 中包含字段名和匹配逻辑；具体域名、IP
+和端口值并非固定在 DLL 中。
 
 这些值仍由 UU 管理。ProxiFyre 不写入这些值，也不会用固定值替换它们。
 
@@ -103,6 +153,101 @@ UU 界面是 32 位进程。加速开始时，`local_proxy.dll` 被加载到 UU 
 
 每个替换都恰好为五字节，只替换原始五字节前缀。函数其余字节仍保留在内存中，
 但不会被执行。
+
+## 被修补检查的语义
+
+规则数据仍会被加载和保留。补丁只替换调用方观察到的函数返回值。
+
+### TCP 进程域名限制（`0x526C0`）
+
+原函数接收进程名和域名，以及一个可选的进程内键。它会查询多组规则容器：
+
+- 一个前置允许/旁路容器；
+- 普通域名条目；
+- 以 `-` 为前缀的条目；
+- 以 `~` 为前缀的条目；
+- 第二个进程内容器。
+
+该函数返回进程/域名组合的限制结果。TCP 路径把非零结果视为限制，因此不会
+加速该目标。其诊断信息为
+`match process domain restriction, process_name = ..., domain = ...`。
+
+补丁返回 `false`，因此调用方看到的是无限制。
+
+### UDP 进程域名限制（`0xB2A10`）
+
+这是 UDP 方向的对应函数。它评估 UDP 的进程/域名容器，并产生相同的调用方
+可见限制结果。补丁返回 `false`。
+
+### 目标 / ProxyAcl 匹配（`0x996A0`）
+
+原函数会把目标地址和端口与解析后的 `ip_port_hijack` 规则进行匹配。规则可以
+按域名正则选择，也可以按带掩码的 IP 网段选择。每条规则还带有端口范围和
+hijack 目标元数据：
+
+- `hijack_ip`；
+- `hijack_port`；
+- `xor_key`；
+- 规则类型。
+
+结果会存入每个流的上下文，用于控制 TCP 路径是否继续进入代理或 hijack
+处理。TCP SYN 路径和 TCP server-push 路径都会使用该结果。
+
+补丁返回 `true`，因此所有已经通过进程选择的目标都被视为匹配。
+
+### TCP 目标封禁列表（`0x9A770`）
+
+原函数从报文地址中读取目标端口，在解析后的 `banlist` 中查找该端口，再把
+目标与该条目的 IP 段进行比对。命中时调用方会把目标视为被封禁，并报告
+`[tcp] banned game ip` 或 `tcp channel is banned`。
+
+补丁返回 `false`，因此封禁列表无法拒绝 TCP 流。
+
+### UDP 游戏封禁列表（`0x9A870`）
+
+这是 UDP 方向的封禁检查。原函数返回 true 时，调用方报告
+`udp channel: packet to game = ... is banned`。补丁返回 `false`。
+
+### 浏览器 QUIC 阻断（`0x994B0`）
+
+原函数检查报文是否为 UDP 目标端口 443（`0x1BB`），以及所属进程是否被
+`block_browser_quic` / `browser_processes` 策略覆盖。命中时调用方报告
+`blocked(browser quic)`，并把该报文从加速路径中移除。
+
+补丁返回 `false`，因此 QUIC 策略检查不会阻断该流。
+
+### UDP 目标/端口封锁规则（`0x9DC80`）
+
+原函数会遍历 `game_main_traffic_rules`。每条规则包含：
+
+- 一个或多个目标端口范围；
+- 一组带前缀长度的 IP 网段；
+- 每条规则的允许或阻止标志。
+
+命中阻止规则的流会被报告为 `packet to game = ... is blocked`。补丁返回
+`false`，因此这些规则无法拒绝 UDP 流。
+
+## 保留的策略
+
+该补丁刻意不是全局“全部加速”开关。以下检查仍然生效：
+
+- 进程资格（`[proxy-acl]`）：游戏白名单、模糊游戏名、发布者、模糊发布者、
+  进程签名、`tcp_whitelists` 和 `udp_whitelists`；
+- `driver_tcp_sync_whitelist`：属于驱动侧 TCP SYN 路径；
+- 代理线路选择、区域选择和线路健康回退；
+- 其他 UU 模式使用的区域锁定和 UDP 模式规则；
+- localhost、私有地址、广播、组播和不支持协议的处理。
+
+## 生效行为
+
+- UU 仍会加载、解析并保存全部策略值。ProxiFyre 只改写已加载映像中的七个
+  函数前缀。
+- UU 已经选中的进程不会再被进程域名、`ip_port_hijack`、封禁列表、浏览器
+  QUIC 或 UDP 流量规则拒绝。其 TCP 和 UDP 流会继续进入剩余的代理选择和
+  传输逻辑。
+- UU 未选中的进程仍然没有资格；补丁不会绕过进程资格层。
+- 由于规则对象和每个函数体的其余部分都保留在原位，只需恢复原始五字节即可
+  恢复原行为，无需重建或替换 DLL。
 
 ## 补丁配置
 
@@ -204,7 +349,9 @@ Settings 页通过 `app-config.json` 中的 `enableUuWhitelistPatch` 控制 UU
 - 兼容版本必须保留全部七个目标签名，并且字节应为已知原始或补丁状态。
 - 函数体发生变化时，必须新增或更新 profile。
 - 签名必须在可执行节中恰好匹配一次。
-- 进程 ACL 验证始终是必要条件。
+- 进程资格始终是必要条件。补丁只影响 UU 已经选中的进程。
+- 驱动侧 `driver_tcp_sync_whitelist` 仍然生效；补丁不会中和驱动路径使用的
+  TCP SYN 白名单。
 - Localhost、私有地址、广播、组播、不支持协议、无可用代理线路以及区域/健康
   回退路径不在该补丁范围内。
 - 运行时补丁需要访问 UU 进程。受保护进程或已提升权限的 UU 可能要求

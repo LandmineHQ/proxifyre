@@ -13,6 +13,11 @@ UU uses the Windows Filtering Platform (WFP) for this path. ProxiFyre applies
 its compatibility patch from the WPF UI and does not modify the installed DLL,
 its on-disk bytes, or its Authenticode signature.
 
+UU policy has two distinct layers. A process-eligibility layer decides whether
+an executable may use UU acceleration at all. A flow-policy layer then decides
+whether an already eligible process may use acceleration for a particular
+destination. The compatibility patch changes only the second layer.
+
 ## Components
 
 | Component | Responsibility |
@@ -33,11 +38,15 @@ can report `local_proxy.dll` version `9.9.9.99`.
 2. `start_local_proxy` loads the UU policy and creates the local policy state.
 3. `local_proxy.dll` parses process, domain, IP, port, protocol, and routing
    configuration.
-4. Per-flow handling first checks the process ACL. An unrelated process is
-   never made eligible by the compatibility patch.
-5. After the process ACL accepts the owner, TCP and UDP paths evaluate
-   process-domain restrictions, destination rules, ban lists, browser QUIC
-   policy, and proxy selection.
+4. Per-flow handling first evaluates the process-eligibility layer
+   (`[proxy-acl]`). It compares the owner against game names, fuzzy names,
+   publishers, publisher IDs, process signatures, and the configured
+   whitelist selectors. An unrelated process is never made eligible by the
+   compatibility patch.
+5. Only after the process layer accepts the owner do the TCP and UDP paths
+   evaluate flow policy: process-domain restrictions, `ip_port_hijack`
+   destination matching, destination ban lists, browser QUIC policy, and UDP
+   traffic rules. The flow then continues into proxy selection.
 6. `local_proxy.dll` writes the selected runtime values to
    `HKLM\SYSTEM\CurrentControlSet\Services\uuwfp\Parameters`.
 7. The same module configures `uuwfp.sys` through control IOCTLs:
@@ -56,24 +65,74 @@ can report `local_proxy.dll` version `9.9.9.99`.
 parse domain names. Domain and destination policy decisions are completed in
 `local_proxy.dll` before the driver is configured.
 
+## Policy Model
+
+UU evaluates acceleration policy in two layers. The compatibility patch only
+changes the second layer.
+
+| Layer | Decides | Inputs | Patched |
+| --- | --- | --- | --- |
+| Process eligibility / ProxyAcl | Whether a process may use UU acceleration at all. | Game whitelist, game names, fuzzy game names, publishers, fuzzy publishers, process signatures, `tcp_whitelists`, `udp_whitelists`. | No |
+| Flow policy | Whether an already eligible process may use acceleration for a specific destination. | `process_domain_restriction`, `ip_port_hijack`, `banlist`, `block_browser_quic` with `browser_processes`, and `game_main_traffic_rules`. | Yes, at the seven return points described below. |
+
+### Process Eligibility / ProxyAcl
+
+The process layer identifies whether the owner of a flow belongs to the
+selected application or game. It compares the executable name, fuzzy name
+patterns, publisher names, UWP publisher IDs, and a process signature. The
+`tcp_whitelists` and `udp_whitelists` values extend the eligible set.
+
+This layer is evaluated before the patched functions. An unrelated process is
+never made eligible by the compatibility patch, even though the later flow
+checks are neutralized.
+
+### Flow Policy
+
+After the process layer accepts the owner, the TCP and UDP paths decide whether
+the destination itself is accelerated. The flow layer consumes:
+
+- `process_domain_restriction` for the selected process/domain combination;
+- `ip_port_hijack` for destination IP, port, domain-regex, and hijack-target
+  matching;
+- `banlist` for destination IP/port entries that must not be accelerated;
+- `block_browser_quic` and `browser_processes` for browser QUIC handling;
+- `game_main_traffic_rules` for UDP port-range and IP-network rules.
+
+`driver_tcp_sync_whitelist` is also loaded by UU, but it belongs to the
+driver-side TCP SYN path rather than the seven patched flow checks. It remains
+active.
+
 ## Policy Variables
 
 The compatibility patch preserves the policy objects and only changes the
-return value of the rejection checks. The main values involved are:
+return value of the listed checks. The values involved in this path are:
 
-| Value | Purpose |
-| --- | --- |
-| `process_domain_restriction` | Enables or controls the process/domain restriction path. The patched functions return a neutral result for this check. |
-| `tcp_whitelists` | TCP acceleration selectors consumed by the local proxy policy. |
-| `udp_whitelists` | UDP acceleration selectors consumed by the local proxy policy. |
-| `ip_port_hijack` | Destination IP/port routing or rewrite policy used when the flow is selected. |
-| `proxy_pid` | PID of the selected local proxy process. |
-| `proxy_name` | Executable or process name associated with the selected proxy. |
-| `proxy_ip` | Remote proxy address handed to `uuwfp.sys`. |
-| `proxy_port` | Remote proxy port handed to `uuwfp.sys`. |
-| `u_on` | UU local proxy enable flag written through the service parameters. |
-| `i_on` | IP/interface policy enable flag written through the service parameters. |
-| `t_s_on` | TCP SYN handling flag written through the service parameters. |
+| Value | Consumed by | Purpose | Patch interaction |
+| --- | --- | --- | --- |
+| `process_domain_restriction` | TCP/UDP process-domain checks | Domain rules associated with the selected process. | The patched functions report no restriction. |
+| `tcp_whitelists` | Process eligibility / ProxyAcl | TCP acceleration selectors. | Preserved. |
+| `udp_whitelists` | Process eligibility / ProxyAcl | UDP acceleration selectors. | Preserved. |
+| `ip_port_hijack` | Destination / ProxyAcl match | Domain-regex or IP/mask rules with port ranges and hijack target metadata (`hijack_ip`, `hijack_port`, `xor_key`). | Every destination is treated as a match. |
+| `banlist` | TCP and UDP destination ban checks | Destination IP ranges keyed by port. | Ban checks report no match. |
+| `block_browser_quic` | Browser QUIC check | Enables or disables the browser QUIC block. | The check reports no block. |
+| `browser_processes` | Browser QUIC check | Process names treated as browsers. | Preserved; the check is short-circuited before evaluating the result. |
+| `game_main_traffic_rules` | UDP destination/port block rules | Port ranges, IP networks with prefix lengths, and per-rule allow/block flags. | Block rules report no match. |
+| `driver_tcp_sync_whitelist` | Driver TCP SYN path | TCP SYN whitelist used by the UU driver path. | Preserved and not patched. |
+| `proxy_pid` | Proxy selection | PID of the selected local proxy process. | Preserved. |
+| `proxy_name` | Proxy selection | Executable or process name associated with the selected proxy. | Preserved. |
+| `proxy_ip` | Driver configuration | Remote proxy address handed to `uuwfp.sys`. | Preserved. |
+| `proxy_port` | Driver configuration | Remote proxy port handed to `uuwfp.sys`. | Preserved. |
+| `u_on` | Service parameters | UU local proxy enable flag. | Preserved. |
+| `i_on` | Service parameters | IP/interface policy enable flag. | Preserved. |
+| `t_s_on` | Service parameters | TCP SYN handling flag. | Preserved. |
+| `update_sni_ext_port` | SNI-extension routing | Auxiliary port used by the SNI-extension path. | Preserved. |
+| `netask_port` | Auxiliary routing | Port used by the netask path. | Preserved. |
+| `region_lock_config` | Region-lock path | Region rules consumed by the region-lock checks. | Preserved. |
+| `pattern_rule` | UDP pattern path | UDP pattern rules used by the region-lock and pattern checks. | Preserved. |
+
+The rule lists are supplied by UU configuration or its backend. The DLL
+contains the field names and matching logic; the concrete domain, IP, and port
+values are not fixed in the DLL.
 
 These values remain owned by UU. ProxiFyre does not write them and does not
 replace them with fixed values.
@@ -115,6 +174,120 @@ The stubs use the target function's own return convention:
 Every replacement is exactly five bytes long and replaces only the original
 five-byte prefix. The rest of the function remains in memory but is never
 reached.
+
+## Patched Check Semantics
+
+The rule data is still loaded and retained. The patch only replaces the
+function result that the caller observes.
+
+### TCP Process-Domain Restriction (`0x526C0`)
+
+The original function receives a process name and a domain, plus an optional
+per-process key. It consults several rule containers:
+
+- an early allow/bypass container;
+- plain domain entries;
+- entries prefixed with `-`;
+- entries prefixed with `~`;
+- a second per-process container.
+
+The function returns a restriction result for the process/domain combination.
+The TCP path treats a nonzero result as a restriction and does not accelerate
+that destination. Its diagnostic message is
+`match process domain restriction, process_name = ..., domain = ...`.
+
+The patch returns `false`, so the caller sees no restriction.
+
+### UDP Process-Domain Restriction (`0xB2A10`)
+
+This is the UDP counterpart. It evaluates the UDP process/domain containers
+and produces the same caller-visible restriction result. The patch returns
+`false`.
+
+### Destination / ProxyAcl Match (`0x996A0`)
+
+The original function matches the destination address and port against the
+parsed `ip_port_hijack` rules. A rule can be selected by a domain regular
+expression or by an IP network with a mask. Each rule also carries a port range
+and hijack-target metadata:
+
+- `hijack_ip`;
+- `hijack_port`;
+- `xor_key`;
+- the rule type.
+
+The result is stored in the per-flow context and controls whether the TCP path
+continues into proxy or hijack handling. The TCP SYN path and the TCP
+server-push path both consume this result.
+
+The patch returns `true`, so every destination that already passed process
+selection is treated as a match.
+
+### TCP Destination Ban List (`0x9A770`)
+
+The original function reads the destination port from the packet address,
+looks the port up in the parsed `banlist`, and checks the destination against
+the matching entry's IP range. A positive result makes the caller treat the
+destination as banned; the caller reports `[tcp] banned game ip` or
+`tcp channel is banned`.
+
+The patch returns `false`, so the ban list cannot reject the TCP flow.
+
+### UDP Game Ban List (`0x9A870`)
+
+This is the UDP counterpart of the ban-list check. When the original function
+returns true, the caller reports
+`udp channel: packet to game = ... is banned`. The patch returns `false`.
+
+### Browser QUIC Block (`0x994B0`)
+
+The original function checks whether the packet is UDP destination port 443
+(`0x1BB`) and whether the owning process is covered by the
+`block_browser_quic` / `browser_processes` policy. A positive result makes the
+caller report `blocked(browser quic)` and remove the packet from the
+accelerated path.
+
+The patch returns `false`, so the QUIC policy check does not block the flow.
+
+### UDP Destination/Port Block Rules (`0x9DC80`)
+
+The original function walks `game_main_traffic_rules`. Each rule contains:
+
+- one or more destination-port ranges;
+- a list of IP networks with prefix lengths;
+- a per-rule allow or block flag.
+
+A flow that matches a blocking rule is reported as
+`packet to game = ... is blocked`. The patch returns `false`, so these rules
+cannot reject the UDP flow.
+
+## Preserved Policy
+
+The patch is deliberately not a global "accelerate everything" switch. The
+following checks remain in force:
+
+- process eligibility (`[proxy-acl]`): game whitelist, fuzzy game names,
+  publishers, fuzzy publishers, process signatures, `tcp_whitelists`, and
+  `udp_whitelists`;
+- `driver_tcp_sync_whitelist`, which belongs to the driver-side TCP SYN path;
+- proxy-line selection, region selection, and line-health fallback;
+- region-lock and UDP pattern rules used by other UU modes;
+- localhost, private, broadcast, multicast, and unsupported-protocol
+  handling.
+
+## Effective Behavior
+
+- UU still loads, parses, and stores all policy values. ProxiFyre only rewrites
+  the seven function prefixes in the loaded image.
+- A process that UU has already selected is no longer rejected by the
+  process-domain, `ip_port_hijack`, ban-list, browser QUIC, or UDP
+  traffic-rule checks. Its TCP and UDP flows continue into the remaining proxy
+  selection and transport logic.
+- A process that UU has not selected remains ineligible; the patch does not
+  bypass the process-eligibility layer.
+- Because the rule objects and the rest of each function body are left in
+  place, restoring the original five bytes restores the original behavior
+  without rebuilding or replacing the DLL.
 
 ## Patch Profile
 
@@ -230,7 +403,10 @@ replace the installed DLL.
   original or patched bytes.
 - A changed function body requires a new or updated profile.
 - A signature must match exactly once in the executable sections.
-- Process ACL validation remains mandatory.
+- Process eligibility remains mandatory. The patch only affects processes
+  that UU has already selected.
+- The driver-side `driver_tcp_sync_whitelist` remains active; the patch does
+  not neutralize the TCP SYN whitelist used by the driver path.
 - Localhost, private, broadcast, multicast, unsupported protocol, unavailable
   proxy line, and region/health fallback paths are outside this patch.
 - Runtime patching requires access to the UU process. Protected processes or an

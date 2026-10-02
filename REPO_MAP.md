@@ -142,10 +142,12 @@ already have consumed them.
 
 ## UU Runtime Patch
 
-The WPF UI can patch seven policy functions in the loaded `local_proxy.dll`
-without changing the installed file or its Authenticode content. The patch
-preserves the UU process ACL and only neutralizes process-domain, destination,
-ban-list, browser QUIC, and UDP destination/port rejection checks.
+The WPF UI can patch seven flow-policy functions in the loaded
+`local_proxy.dll` without changing the installed file or its Authenticode
+content. The patch preserves the process-eligibility layer (`[proxy-acl]`
+game/name/publisher/signature checks) and `driver_tcp_sync_whitelist`, and
+only neutralizes the flow-level process-domain, destination, ban-list, browser
+QUIC, and UDP destination/port rejection checks.
 
 Patch profiles live in `src/Shared/UuPatchProfiles.json`. The maintained
 `uu-5247` profile pins the original and patched DLL SHA256 values and provides
