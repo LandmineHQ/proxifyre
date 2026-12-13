@@ -1,5 +1,5 @@
 {
-  "version": "4.0.0-beta",
+  "version": "4.0.0-beta.2",
   "sourceUrl": "https://github.com/LandmineHQ/proxifyre",
-  "announcement": "4.0.0-beta：WinDivert 数据平面稳定性升级，优化 UDP 转发、详细日志与注册流程。"
+  "announcement": "4.0.0-beta.2：重构 AOT 控制面与宿主编排，新增连接遥测并整理应用规则页，全面重构 WinDivert IPv4/IPv6 TCP/UDP 流量转发与 CI/Release 发布流水线。"
 }
