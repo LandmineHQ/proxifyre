@@ -3,9 +3,7 @@ name: Build
 on:
   push:
     branches:
-      - "**"
-    tags:
-      - "v*"
+      - main
   pull_request:
     branches:
       - main
@@ -16,12 +14,13 @@ permissions:
 
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build:
     name: Build Windows x64 release
     runs-on: windows-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -36,8 +35,18 @@ jobs:
             **/*.csproj
             global.json
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
       - name: Show toolchain
-        run: dotnet --info
+        run: |
+          dotnet --info
+          node --version
+
+      - name: Test release run resolver
+        run: node --test .github/scripts/resolve-build-run.test.mjs
 
       - name: Build Release
         shell: pwsh
@@ -77,11 +86,74 @@ jobs:
         shell: pwsh
         run: .\scripts\proxifyre.ps1 package -Configuration Release
 
+      - name: Write build metadata
+        id: metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PackagePath = "release/proxifyre-win-x64.zip"
+          $MetadataPath = "release/build-metadata.json"
+
+          if (-not (Test-Path -LiteralPath $PackagePath -PathType Leaf)) {
+              throw "Release package $PackagePath does not exist."
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $PackagePath).Path)
+          try {
+              $entry = $archive.GetEntry("manifest.json")
+              if ($null -eq $entry) {
+                  throw "Release package $PackagePath does not contain manifest.json."
+              }
+              $reader = [System.IO.StreamReader]::new($entry.Open(), [System.Text.UTF8Encoding]::new($false))
+              try {
+                  $manifest = $reader.ReadToEnd() | ConvertFrom-Json
+              }
+              finally {
+                  $reader.Dispose()
+              }
+          }
+          finally {
+              $archive.Dispose()
+          }
+
+          $manifestVersion = ([string]$manifest.version).Trim()
+          if ($manifestVersion -notmatch "^v?[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$") {
+              throw "manifest.json version '$manifestVersion' is not a semantic version."
+          }
+          $normalizedVersion = $manifestVersion -replace '^v', ''
+
+          $packageSha256 = (Get-FileHash -LiteralPath $PackagePath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $metadata = [ordered]@{
+              artifact         = "proxifyre-win-x64"
+              package          = "proxifyre-win-x64.zip"
+              package_sha256   = $packageSha256
+              commit           = $env:GITHUB_SHA
+              platform         = "win-x64"
+              manifest_version = $manifestVersion
+              release_tag      = "v$normalizedVersion"
+              run_id           = [string]$env:GITHUB_RUN_ID
+              run_attempt      = [string]$env:GITHUB_RUN_ATTEMPT
+              workflow         = $env:GITHUB_WORKFLOW_REF
+          }
+
+          [System.IO.File]::WriteAllText(
+              (Join-Path (Get-Location).Path $MetadataPath),
+              ($metadata | ConvertTo-Json -Depth 4) + "`n",
+              [System.Text.UTF8Encoding]::new($false))
+
+          "manifest_version=$manifestVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "release_tag=v$normalizedVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "package_sha256=$packageSha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
       - name: Upload Windows release
         uses: actions/upload-artifact@v7
         with:
           name: proxifyre-win-x64
-          path: release/proxifyre-win-x64.zip
+          path: |
+            release/proxifyre-win-x64.zip
+            release/build-metadata.json
           if-no-files-found: error
           retention-days: 90
 
@@ -94,5 +166,11 @@ jobs:
             "- Build ID: ``${{ github.run_id }}``",
             "- Commit: ``${{ github.sha }}``",
             "- Artifact: ``proxifyre-win-x64``",
-            "- Package: ``proxifyre-win-x64.zip``"
+            "- Package: ``proxifyre-win-x64.zip``",
+            "- Manifest version: ``${{ steps.metadata.outputs.manifest_version }}``",
+            "- Release tag: ``${{ steps.metadata.outputs.release_tag }}``",
+            "- Package SHA256: ``${{ steps.metadata.outputs.package_sha256 }}``",
+            "",
+            "The Release workflow downloads this artifact by run ID and never rebuilds it.",
+            "``build-metadata.json`` is uploaded next to the ZIP and is not part of it."
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append

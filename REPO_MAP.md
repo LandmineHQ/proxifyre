@@ -643,3 +643,20 @@ entries are:
 documentation-only and must not be staged into the release ZIP.
 `ProxiFyre.Probe.dll` is diagnostic-only and is also excluded from the
 production package.
+
+`.github/workflows/build.yml` builds that package on `push` to `main`, on
+`pull_request` targeting `main`, and on `workflow_dispatch`. It runs the
+resolver unit tests and the driver-free self-tests before packaging, then
+uploads artifact `proxifyre-win-x64` containing the ZIP and a sibling
+`build-metadata.json`. The metadata records the package SHA-256, commit, run ID,
+and manifest version; it is deliberately kept outside the ZIP so the entry
+contract above stays fixed.
+
+`.github/workflows/release.yml` publishes from a `v*` tag push or a manual
+`workflow_dispatch`. `.github/scripts/resolve-build-run.mjs` resolves the tag
+commit and binds it to a single already-successful `build.yml` `push` run on
+`main`; a missing, running, failed, or mismatched run fails the release instead
+of waiting. Publication verifies `build-metadata.json`, the ZIP SHA-256, and the
+packaged `manifest.json` version, refuses to overwrite an existing Release, and
+creates a normal (non-draft) Release with `gh release create --verify-tag`. The
+uploaded asset is named `proxifyre-<version>-build-<runId>-<shortSha>.zip`.

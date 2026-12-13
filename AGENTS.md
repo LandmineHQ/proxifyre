@@ -169,18 +169,34 @@ Use the repository wrapper for normal work:
 ## CI And Releases
 
 - `.github/workflows/build.yml` is the only CI producer for the Windows release
-  artifact. It must run:
+  artifact. It runs on `push` to `main`, on `pull_request` targeting `main`, and
+  on `workflow_dispatch`; it does not listen for `v*` tags, because a tag push
+  must publish an artifact that already exists rather than produce a second one.
+- A `build.yml` run must execute, in order:
 
   ```powershell
+  node --test .github/scripts/resolve-build-run.test.mjs
   .\scripts\proxifyre.ps1 build -Configuration Release
   .\scripts\proxifyre.ps1 test packet-selftest -Configuration Release
+  .\scripts\proxifyre.ps1 test module-selftest -Configuration Release
+  .\scripts\proxifyre.ps1 test host-selftest -Configuration Release
   .\scripts\proxifyre.ps1 test tcp-selftest -Configuration Release
   .\scripts\proxifyre.ps1 test udp-selftest -Configuration Release
+  .\scripts\proxifyre.ps1 test connection-selftest -Configuration Release
+  .\scripts\proxifyre.ps1 test ui-selftest -Configuration Release
+  .\scripts\proxifyre.ps1 test traffic-telemetry -Configuration Release
   .\scripts\proxifyre.ps1 package -Configuration Release
   ```
 
 - Keep the artifact name `proxifyre-win-x64` and staged package name
   `proxifyre-win-x64.zip` stable. The Release workflow downloads them by name.
+- The `proxifyre-win-x64` artifact contains `proxifyre-win-x64.zip` plus a
+  sibling `build-metadata.json` produced by the `Write build metadata` step.
+  The metadata file stays outside the ZIP, so the package contract below is
+  unaffected. It records `artifact`, `package`, `package_sha256` (lowercase
+  hex), `commit`, `platform`, `manifest_version`, `release_tag`, `run_id`,
+  `run_attempt`, and `workflow`; the Release workflow refuses to publish when
+  any of those disagree with the tag or the downloaded bytes.
 - Keep the ZIP staging contract aligned with the application layout. Required
   entries are `ProxiFyre.exe`, `ProxiFyre.dll`, `ProxiFyre.deps.json`,
   `ProxiFyre.runtimeconfig.json`, `ProxiFyre.Module.dll`,
@@ -189,21 +205,35 @@ Use the repository wrapper for normal work:
   `UuPatchProfiles.json`.
 - Keep release staging and validation in `scripts/package-release.ps1`; do not
   duplicate the production file allowlist in workflow YAML.
-- Keep `manifest.json`, the application file version, and the manual Release
-  `version` input synchronized. Packaging and release promotion must fail on a
-  mismatch.
+- Keep `manifest.json`, the application file version, and the release tag
+  synchronized. Packaging, the `build-metadata.json` version check, and release
+  promotion must each fail on a mismatch.
 - Keep `README.md`, `UU_ACCELERATOR.md`, and `UU_ACCELERATOR.zh-CN.md` out of
   the release ZIP because they are not runtime dependencies.
 - Do not stage local configuration, logs, PDB files, build caches, or runtime
   DLL copies. The official WinDivert DLL, driver, and license are required
   release entries.
-- Release promotion is manual and requires a successful numeric `build_id`
-  plus a semantic `version`. New releases remain drafts unless the user
-  explicitly requests immediate publication.
+- `.github/workflows/release.yml` publishes from a `v*` tag push or a manual
+  `workflow_dispatch` (`version` required, `build_id` optional, `prerelease`
+  optional and defaulting to `false`). A tag push always publishes a normal
+  Release; a hyphen in the version never implies a pre-release.
+- `.github/scripts/resolve-build-run.mjs` binds the tag to one already-successful
+  `build.yml` `push` run on `main` for the tagged commit. It resolves the tag
+  commit and the workflow identity, lists runs once, and fails closed on a
+  missing tag, a missing run, a still-running run, a failed run, a mismatched
+  trigger commit, or an ambiguous workflow path. Do not add polling, retries, or
+  a wait loop to it; a release that cannot be bound to a finished run must fail.
+- Publishing verifies `build-metadata.json`, the downloaded ZIP SHA-256, and the
+  packaged `manifest.json` version, refuses to overwrite an existing Release,
+  and publishes directly with `gh release create --verify-tag` (never
+  `--draft`, never `--clobber`). The asset keeps the
+  `proxifyre-<version>-build-<runId>-<shortSha>.zip` name.
 - After changing workflows, run:
 
   ```powershell
+  node --test .github/scripts/resolve-build-run.test.mjs
   actionlint .github/workflows/build.yml .github/workflows/release.yml
+  .\scripts\proxifyre.ps1 package -Configuration Release
   ```
 
   Also reproduce `scripts/package-release.ps1` against a local Release build.

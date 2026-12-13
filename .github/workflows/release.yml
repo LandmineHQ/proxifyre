@@ -1,142 +1,270 @@
 name: Release
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
-      build_id:
-        description: "GitHub Actions run ID that contains the proxifyre-win-x64 artifact"
-        required: true
-        type: string
       version:
-        description: "Release version or tag, for example v3.0.4"
+        description: "Release tag, for example v4.0.0. Must match manifest.json in the built package."
         required: true
         type: string
+      build_id:
+        description: "Optional Build run ID. Leave empty to use the successful build.yml run on main for the tag commit."
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Publish as a pre-release instead of a normal release."
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   actions: read
   contents: write
 
 concurrency:
-  group: release-${{ inputs.version }}
+  group: release-${{ inputs.version || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   release:
     name: Publish Windows x64 release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Validate inputs
+      - name: Resolve release metadata
+        id: meta
         env:
-          BUILD_ID: ${{ inputs.build_id }}
-          VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          if [[ ! "$BUILD_ID" =~ ^[0-9]+$ ]]; then
-            echo "build_id must be a numeric GitHub Actions run ID." >&2
-            exit 1
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            VERSION="$REF_NAME"
+            PRERELEASE=false
+          else
+            VERSION="$INPUT_VERSION"
+            if [[ "$INPUT_PRERELEASE" == "true" ]]; then
+              PRERELEASE=true
+            else
+              PRERELEASE=false
+            fi
           fi
 
           if [[ ! "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "version must be a semantic version, for example v3.0.4 or 3.0.4-rc.1." >&2
+            echo "version must be a semantic version, for example v4.0.0 or v4.0.0-rc.1" >&2
             exit 1
           fi
 
-      - name: Validate build run
-        id: build
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Refuse to overwrite an existing release
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_ID: ${{ inputs.build_id }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          STATUS="$(gh run view "$BUILD_ID" --repo "$GITHUB_REPOSITORY" --json status --jq '.status')"
-          CONCLUSION="$(gh run view "$BUILD_ID" --repo "$GITHUB_REPOSITORY" --json conclusion --jq '.conclusion')"
-          HEAD_SHA="$(gh run view "$BUILD_ID" --repo "$GITHUB_REPOSITORY" --json headSha --jq '.headSha')"
-          HEAD_BRANCH="$(gh run view "$BUILD_ID" --repo "$GITHUB_REPOSITORY" --json headBranch --jq '.headBranch')"
+          set -euo pipefail
 
-          if [[ "$STATUS" != "completed" || "$CONCLUSION" != "success" ]]; then
-            echo "Build run $BUILD_ID is not a successful completed run." >&2
-            echo "status=$STATUS conclusion=$CONCLUSION" >&2
-            exit 1
-          fi
+          ENCODED_VERSION="$(jq -rn --arg value "$VERSION" '$value | @uri')"
+          STATUS="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/vnd.github+json" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$ENCODED_VERSION")"
 
-          if [[ "$HEAD_BRANCH" != "main" && ! "$HEAD_BRANCH" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            echo "Build run $BUILD_ID is not from main or a version tag: $HEAD_BRANCH" >&2
-            exit 1
-          fi
+          case "$STATUS" in
+            404) echo "No release exists for $VERSION yet." ;;
+            200)
+              echo "Release $VERSION already exists. Delete or rename it before publishing again." >&2
+              exit 1
+              ;;
+            *)
+              echo "Unexpected GitHub API status $STATUS while checking release $VERSION." >&2
+              exit 1
+              ;;
+          esac
 
-          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
-          echo "short_sha=${HEAD_SHA:0:7}" >> "$GITHUB_OUTPUT"
+      - name: Resolve the successful Build run for the tag commit
+        id: build
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_ID: ${{ inputs.build_id }}
+          PUSHED_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
+          REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/resolve-build-run.mjs
 
       - name: Download Windows release
         uses: actions/download-artifact@v8
         with:
           name: proxifyre-win-x64
           path: release-assets
-          run-id: ${{ inputs.build_id }}
+          run-id: ${{ steps.build.outputs.run_id }}
           repository: ${{ github.repository }}
           github-token: ${{ github.token }}
 
-      - name: Prepare release asset
+      - name: Verify artifact metadata and prepare release asset
         id: asset
         env:
-          BUILD_ID: ${{ inputs.build_id }}
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          HEAD_SHA: ${{ steps.build.outputs.head_sha }}
+          BUILD_RUN_ID: ${{ steps.build.outputs.run_id }}
           SHORT_SHA: ${{ steps.build.outputs.short_sha }}
         run: |
-          SOURCE="$(find release-assets -type f -name 'proxifyre-win-x64.zip' -print -quit)"
-          test -n "$SOURCE"
-          test -f "$SOURCE"
+          set -euo pipefail
 
-          MANIFEST_VERSION="$(unzip -p "$SOURCE" manifest.json | jq -r '.version')"
+          SOURCE_ZIP="release-assets/proxifyre-win-x64.zip"
+          METADATA="release-assets/build-metadata.json"
+
+          test -f "$SOURCE_ZIP" || { echo "Artifact does not contain proxifyre-win-x64.zip." >&2; exit 1; }
+          test -f "$METADATA" || { echo "Artifact does not contain build-metadata.json." >&2; exit 1; }
+
           NORMALIZED_VERSION="${VERSION#v}"
-          NORMALIZED_MANIFEST_VERSION="${MANIFEST_VERSION#v}"
-          if [[ "$NORMALIZED_MANIFEST_VERSION" != "$NORMALIZED_VERSION" ]]; then
-            echo "Release version $VERSION does not match package manifest version $MANIFEST_VERSION." >&2
+
+          jq -e \
+            --arg commit "$HEAD_SHA" \
+            --arg run_id "$BUILD_RUN_ID" \
+            --arg version "$NORMALIZED_VERSION" \
+            '.artifact == "proxifyre-win-x64"
+              and .package == "proxifyre-win-x64.zip"
+              and .platform == "win-x64"
+              and .commit == $commit
+              and .run_id == $run_id
+              and (.manifest_version | ltrimstr("v")) == $version
+              and (.package_sha256 | test("^[0-9a-f]{64}$"))' \
+            "$METADATA" > /dev/null \
+            || { echo "build-metadata.json does not describe Build run $BUILD_RUN_ID at commit $HEAD_SHA." >&2; exit 1; }
+
+          EXPECTED_SHA256="$(jq -r '.package_sha256' "$METADATA")"
+          ACTUAL_SHA256="$(sha256sum "$SOURCE_ZIP" | cut -d' ' -f1)"
+          if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+            echo "Downloaded package SHA-256 $ACTUAL_SHA256 does not match recorded $EXPECTED_SHA256." >&2
             exit 1
           fi
 
-          ASSET="release-assets/proxifyre-${VERSION}-build-${BUILD_ID}-${SHORT_SHA}.zip"
-          mv "$SOURCE" "$ASSET"
+          PACKAGE_VERSION="$(unzip -p "$SOURCE_ZIP" manifest.json | jq -r '.version')"
+          if [[ "${PACKAGE_VERSION#v}" != "$NORMALIZED_VERSION" ]]; then
+            echo "Package manifest.json version $PACKAGE_VERSION does not match release version $VERSION." >&2
+            echo "Update manifest.json and the file version together before tagging." >&2
+            exit 1
+          fi
+
+          unzip -p "$SOURCE_ZIP" manifest.json | jq -r '.announcement // ""' > announcement.md
+
+          mkdir -p assets
+          ASSET="assets/proxifyre-${VERSION}-build-${BUILD_RUN_ID}-${SHORT_SHA}.zip"
+          mv "$SOURCE_ZIP" "$ASSET"
 
           echo "path=$ASSET" >> "$GITHUB_OUTPUT"
-          echo "sha256=$(sha256sum "$ASSET" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "filename=$(basename "$ASSET")" >> "$GITHUB_OUTPUT"
+          echo "sha256=$ACTUAL_SHA256" >> "$GITHUB_OUTPUT"
 
-      - name: Create or update release
+      - name: Generate release body
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_RUN_ID: ${{ steps.build.outputs.run_id }}
+          HEAD_SHA: ${{ steps.build.outputs.head_sha }}
+          ASSET_FILENAME: ${{ steps.asset.outputs.filename }}
+          ASSET_SHA256: ${{ steps.asset.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+
+          RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID}"
+          ENCODED_VERSION="$(jq -rn --arg value "$VERSION" '$value | @uri')"
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${ENCODED_VERSION}/${ASSET_FILENAME}"
+
+          printf '%s\n' \
+            "## Downloads" \
+            "" \
+            "Built from \`${HEAD_SHA}\` by [Build run ${BUILD_RUN_ID}](${RUN_URL}). This release contains the artifact from that run and was not rebuilt." \
+            "" \
+            "| Platform | Download | SHA-256 |" \
+            "| --- | --- | --- |" \
+            "| Windows x64 | [\`${ASSET_FILENAME}\`](${DOWNLOAD_URL}) | \`${ASSET_SHA256}\` |" \
+            > release-body.md
+
+          if [[ -s announcement.md ]] && grep -q '[^[:space:]]' announcement.md; then
+            printf '\n## Notes\n\n' >> release-body.md
+            cat announcement.md >> release-body.md
+            printf '\n' >> release-body.md
+          fi
+
+      - name: Re-check release does not exist
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
-          ASSET: ${{ steps.asset.outputs.path }}
-          HEAD_SHA: ${{ steps.build.outputs.head_sha }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $VERSION already exists. Adding build asset."
-            gh release upload "$VERSION" "$ASSET" \
-              --repo "$GITHUB_REPOSITORY" \
-              --clobber
-          else
-            echo "Release $VERSION does not exist. Creating a draft release."
-            gh release create "$VERSION" "$ASSET" \
-              --repo "$GITHUB_REPOSITORY" \
-              --draft \
-              --title "$VERSION" \
-              --target "$HEAD_SHA" \
-              --generate-notes
+          set -euo pipefail
+
+          ENCODED_VERSION="$(jq -rn --arg value "$VERSION" '$value | @uri')"
+          STATUS="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/vnd.github+json" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$ENCODED_VERSION")"
+
+          case "$STATUS" in
+            404) echo "Release $VERSION is still absent. Publishing." ;;
+            200)
+              echo "Release $VERSION was created by someone else while this run was preparing. Aborting instead of overwriting it." >&2
+              exit 1
+              ;;
+            *)
+              echo "Unexpected GitHub API status $STATUS while re-checking release $VERSION." >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Create published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          HEAD_SHA: ${{ steps.build.outputs.head_sha }}
+          ASSET_PATH: ${{ steps.asset.outputs.path }}
+        run: |
+          set -euo pipefail
+
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --target "$HEAD_SHA" --title "$VERSION" --notes-file release-body.md)
+          if [[ "$PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
           fi
+
+          gh release create "$VERSION" "${args[@]}" "$ASSET_PATH"
 
       - name: Write release information
         env:
-          VERSION: ${{ inputs.version }}
-          BUILD_ID: ${{ inputs.build_id }}
-          ASSET: ${{ steps.asset.outputs.path }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          BUILD_RUN_ID: ${{ steps.build.outputs.run_id }}
+          HEAD_SHA: ${{ steps.build.outputs.head_sha }}
+          ASSET_FILENAME: ${{ steps.asset.outputs.filename }}
           ASSET_SHA256: ${{ steps.asset.outputs.sha256 }}
         run: |
           {
-            echo "## Release"
+            echo "## Release published"
             echo
             echo "- Version: \`$VERSION\`"
-            echo "- Build ID: \`$BUILD_ID\`"
-            echo "- Asset: \`$ASSET\`"
+            echo "- Pre-release: \`$PRERELEASE\`"
+            echo "- Commit: \`$HEAD_SHA\`"
+            echo "- Build run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID"
+            echo "- Asset: \`$ASSET_FILENAME\`"
             echo "- SHA256: \`$ASSET_SHA256\`"
+            echo "- Release page: https://github.com/$GITHUB_REPOSITORY/releases/tag/$VERSION"
           } >> "$GITHUB_STEP_SUMMARY"
