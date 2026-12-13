@@ -5,23 +5,29 @@ using System.Net.Sockets;
 
 namespace ProxiFyre;
 
+/// <summary>
+/// Thinnest possible adapter between the packet router and <see cref="UdpDirectRelay"/>.
+///
+/// This type used to carry its own active-flow map, its own target factory and its
+/// own owner-validity check, all three of which duplicated state that already lived
+/// in the relay or in <see cref="FlowProcessAttributor"/>. They could disagree after
+/// a configuration reload: the relay would evict a target while this map still
+/// reported the flow as active. Nothing here owns state now; every call forwards to
+/// the relay, and the two remaining responsibilities are the ones that genuinely
+/// belong to the adapter: log throttling and the new-flow log line.
+/// </summary>
 internal sealed class WinDivertUdpRelay : IDisposable
 {
-    private readonly DynamicAppConfiguration _configuration;
-    private readonly ProcessLookup _processLookup;
     private readonly UdpDirectRelay _relay;
     private readonly WinDivertPacketInjector _injector;
     private readonly Action<string> _log;
     private readonly Action<string> _warningLog;
     private readonly DetailedLoggingState _detailedLogging;
-    private readonly TimeProvider _timeProvider;
-    private readonly ConcurrentDictionary<UdpRelayKey, byte> _activeFlows = new();
     private readonly ConcurrentDictionary<string, long> _throttledLogTimes = new();
     private bool _disposed;
 
     public WinDivertUdpRelay(
-        DynamicAppConfiguration configuration,
-        ProcessLookup processLookup,
+        FlowProcessAttributor attributor,
         WinDivertPacketInjector injector,
         Action<string> log,
         TrafficCounter trafficCounter,
@@ -29,15 +35,13 @@ internal sealed class WinDivertUdpRelay : IDisposable
         TimeProvider timeProvider,
         bool detailedLogging,
         DetailedLoggingState? detailedLoggingState = null,
-        Action<string>? warningLog = null)
+        Action<string>? warningLog = null,
+        ConnectionRegistry? connectionRegistry = null)
     {
-        _configuration = configuration;
-        _processLookup = processLookup;
         _injector = injector;
         _log = log;
         _warningLog = warningLog ?? log;
         _detailedLogging = detailedLoggingState ?? new DetailedLoggingState(detailedLogging);
-        _timeProvider = timeProvider;
         _relay = new UdpDirectRelay(
             log,
             detailedLogging,
@@ -45,12 +49,12 @@ internal sealed class WinDivertUdpRelay : IDisposable
             packetWakeSignal,
             timeProvider,
             _detailedLogging,
-            _warningLog);
+            _warningLog,
+            connectionRegistry);
         _relay.SetResponseInjector(InjectResponse);
         _relay.SetErrorInjector(InjectError);
-        _relay.SetResponseValidator(IsTargetCurrent);
+        _relay.SetResponseValidator(attributor.IsOwnerCurrent);
         _relay.SetOutboundBypass(static _ => { }, static _ => { });
-        _relay.SetTargetRedirectUnregister(static _ => { });
     }
 
     public void Start(CancellationToken cancellationToken)
@@ -60,74 +64,72 @@ internal sealed class WinDivertUdpRelay : IDisposable
     }
 
     public bool TryHandlePacket(
-        PacketView packet,
-        uint interfaceIndex,
-        uint subInterfaceIndex,
+        in CapturedPacketInfo packet,
+        UdpRelayKey key,
+        DirectRelayTarget target,
+        ReadOnlySpan<byte> payload,
         ProcessInfo process,
         string? matchedPattern,
         long captureTimestamp,
         long processResolvedTimestamp,
+        long targetReadyTimestamp,
         out bool createdFlow)
     {
         createdFlow = false;
-        if (interfaceIndex == 0)
+        if (packet.InterfaceIndex == 0)
         {
             LogThrottled(
                 "unresolved-interface",
-                $"WinDivert UDP relay dropped unresolved-interface flow for {packet.SourceAddress}:{packet.SourcePort} -> {packet.DestinationAddress}:{packet.DestinationPort}.");
+                $"WinDivert UDP relay dropped unresolved-interface flow for " +
+                $"{packet.SourceAddress}:{packet.SourcePort} -> {packet.DestinationAddress}:{packet.DestinationPort}.");
             return false;
         }
 
-        var key = CreateRelayKey(packet, interfaceIndex, subInterfaceIndex, process.ProcessId);
-        createdFlow = _activeFlows.TryAdd(key, 0);
-        if (createdFlow)
-        {
-            _log(
-                $"APP UDP CONNECT pid={process.ProcessId} local={packet.SourceAddress}:{packet.SourcePort} target={packet.DestinationAddress}:{packet.DestinationPort} payloadBytes={packet.UdpPayload.Length} pattern={matchedPattern}");
-        }
-
-        var targetStartedTimestamp = Stopwatch.GetTimestamp();
-        var target = CreateTarget(
-            packet,
-            interfaceIndex,
-            subInterfaceIndex,
-            process,
-            matchedPattern);
-        var targetReadyTimestamp = Stopwatch.GetTimestamp();
         if (!_relay.TrySubmit(
                 key,
                 target,
-                packet.UdpPayload.ToArray(),
+                payload.ToArray(),
                 packet.DestinationAddress,
                 packet.DestinationPort,
                 out var failureReason,
-                out var retryable))
+                out var retryable,
+                out createdFlow))
         {
-            if (!retryable)
+            // The relay already dropped the target record on a non-retryable
+            // failure. A retryable one is a saturated send queue: keep the flow on
+            // exactly one path by marking it bypassed so later datagrams are never
+            // split between relayed and direct delivery.
+            _relay.Remove(key);
+            if (retryable)
             {
-                _relay.Remove(key);
-                _activeFlows.TryRemove(key, out _);
-            }
-            else
-            {
-                // Keep the flow on one path: stop the saturated relay session
-                // and let this and subsequent datagrams pass through directly.
-                _relay.Remove(key);
-                _activeFlows.TryRemove(key, out _);
                 _relay.MarkBypassedFlow(key);
             }
 
             LogThrottled(
                 "submit-failure",
-                $"WinDivert UDP relay rejected packet for {packet.SourceAddress}:{packet.SourcePort} -> {packet.DestinationAddress}:{packet.DestinationPort}: {failureReason}");
+                $"WinDivert UDP relay rejected packet for " +
+                $"{packet.SourceAddress}:{packet.SourcePort} -> {packet.DestinationAddress}:{packet.DestinationPort}: " +
+                $"{failureReason}");
             return false;
         }
 
-        if (createdFlow && _detailedLogging.Enabled)
+        // Timestamp the moment the relay accepted the datagram, so submitMs is the
+        // real submission cost rather than a constant zero measured before the call.
+        var submittedTimestamp = Stopwatch.GetTimestamp();
+        if (createdFlow)
         {
-            var submittedTimestamp = Stopwatch.GetTimestamp();
             _log(
-                $"UDP relay timing resolveMs={Stopwatch.GetElapsedTime(captureTimestamp, processResolvedTimestamp).TotalMilliseconds:F2} targetMs={Stopwatch.GetElapsedTime(targetStartedTimestamp, targetReadyTimestamp).TotalMilliseconds:F2} submitMs={Stopwatch.GetElapsedTime(targetReadyTimestamp, submittedTimestamp).TotalMilliseconds:F2} totalMs={Stopwatch.GetElapsedTime(captureTimestamp, submittedTimestamp).TotalMilliseconds:F2}");
+                $"APP UDP CONNECT pid={process.ProcessId} local={packet.SourceAddress}:{packet.SourcePort} " +
+                $"target={packet.DestinationAddress}:{packet.DestinationPort} payloadBytes={payload.Length} " +
+                $"pattern={matchedPattern}");
+            if (_detailedLogging.Enabled)
+            {
+                _log(
+                    $"UDP relay timing resolveMs={Stopwatch.GetElapsedTime(captureTimestamp, processResolvedTimestamp).TotalMilliseconds:F2} " +
+                    $"targetMs={Stopwatch.GetElapsedTime(processResolvedTimestamp, targetReadyTimestamp).TotalMilliseconds:F2} " +
+                    $"submitMs={Stopwatch.GetElapsedTime(targetReadyTimestamp, submittedTimestamp).TotalMilliseconds:F2} " +
+                    $"totalMs={Stopwatch.GetElapsedTime(captureTimestamp, submittedTimestamp).TotalMilliseconds:F2}");
+            }
         }
 
         return true;
@@ -143,6 +145,11 @@ internal sealed class WinDivertUdpRelay : IDisposable
         return _relay.IsRelayOutboundFlow(key);
     }
 
+    public bool IsRelayOutboundLocalEndpoint(IPAddress localAddress, ushort localPort)
+    {
+        return _relay.IsRelayOutboundLocalEndpoint(localAddress, localPort);
+    }
+
     public bool IsBypassedFlow(UdpRelayKey key)
     {
         return _relay.IsBypassedFlow(key);
@@ -151,19 +158,11 @@ internal sealed class WinDivertUdpRelay : IDisposable
     public void ApplyConfiguration(AppConfiguration configuration)
     {
         _relay.ApplyConfiguration(configuration);
-        foreach (var key in _activeFlows.Keys)
-        {
-            if (!_relay.TryGetTarget(key, out _))
-            {
-                _activeFlows.TryRemove(key, out _);
-            }
-        }
     }
 
     public void Remove(UdpRelayKey key)
     {
         _relay.Remove(key);
-        _activeFlows.TryRemove(key, out _);
     }
 
     private bool InjectResponse(
@@ -181,74 +180,6 @@ internal sealed class WinDivertUdpRelay : IDisposable
         SocketError socketError)
     {
         _injector.InjectUdpError(target, remoteEndPoint, originalPayload, socketError);
-    }
-
-    private bool IsTargetCurrent(DirectRelayTarget target)
-    {
-        var process = _processLookup.GetProcessInfo(target.ProcessId);
-        return process is not null
-            && process.Name.Equals(target.ProcessName, StringComparison.OrdinalIgnoreCase)
-            && process.Path.Equals(target.ProcessPath, StringComparison.OrdinalIgnoreCase)
-            && _processLookup.ValidateProcessIdentity(
-                target.ProcessId,
-                target.ProcessStartTimeUtcTicks)
-            && _configuration.Current.TryGetMatchingPattern(process, out _, out _);
-    }
-
-    private DirectRelayTarget CreateTarget(
-        PacketView packet,
-        uint interfaceIndex,
-        uint subInterfaceIndex,
-        ProcessInfo process,
-        string? matchedPattern)
-    {
-        var hasResolvedMtu = NetworkInterfaceIndexResolver.TryGetMtu(
-            (int)interfaceIndex,
-            packet.AddressFamily,
-            out var resolvedMtu);
-        if (!hasResolvedMtu)
-        {
-            _warningLog(
-                $"WinDivert UDP relay MTU lookup failed for interfaceIndex={interfaceIndex}; using 1500.");
-        }
-
-        var mtu = hasResolvedMtu ? resolvedMtu : 1500;
-        return new DirectRelayTarget(
-            packet.DestinationAddress,
-            packet.DestinationPort,
-            _timeProvider.GetUtcNow(),
-            process.ProcessId,
-            process.Name,
-            process.Path,
-            matchedPattern ?? string.Empty,
-            packet.SourceAddress,
-            packet.SourcePort,
-            new IntPtr(interfaceIndex),
-            AdapterMtu: mtu,
-            InterfaceIndex: (int)interfaceIndex,
-            SubInterfaceIndex: subInterfaceIndex,
-            WireAddressFamily: (ushort)(packet.AddressFamily == AddressFamily.InterNetwork ? 2 : 23),
-            ProcessStartTimeUtcTicks: process.StartTimeUtcTicks);
-    }
-
-    private static UdpRelayKey CreateRelayKey(
-        PacketView packet,
-        uint interfaceIndex,
-        uint subInterfaceIndex,
-        int processId)
-    {
-        return new UdpRelayKey(
-            new IntPtr(interfaceIndex),
-            0,
-            packet.SourceAddress,
-            packet.SourcePort,
-            packet.DestinationAddress,
-            packet.DestinationPort,
-            subInterfaceIndex,
-            compartmentId: 0,
-            (ushort)(packet.AddressFamily == AddressFamily.InterNetwork ? 2 : 23),
-            (uint)processId,
-            flowId: 0);
     }
 
     private void LogThrottled(string category, string message)
@@ -271,7 +202,6 @@ internal sealed class WinDivertUdpRelay : IDisposable
         }
 
         _disposed = true;
-        _activeFlows.Clear();
         _relay.Dispose();
     }
 }

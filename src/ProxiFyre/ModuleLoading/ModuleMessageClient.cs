@@ -3,6 +3,13 @@ using System.Text;
 
 namespace ProxiFyre;
 
+/// <summary>
+/// Owns the UI-side message window that receives module events and sends
+/// authenticated commands. All Win32 failures are surfaced: a message-loop
+/// error, a rejected UIPI filter change, or an oversized payload is reported by
+/// the same diagnostic sink instead of disappearing into a discarded return
+/// value.
+/// </summary>
 internal sealed unsafe class ModuleMessageClient : IDisposable
 {
     private const int HwndMessage = -3;
@@ -11,19 +18,25 @@ internal sealed unsafe class ModuleMessageClient : IDisposable
     private const uint WmClose = 0x0010;
     private const uint WmDestroy = 0x0002;
     private const uint WmNull = 0x0000;
+    private const int ErrorInsufficientBuffer = 122;
 
     private readonly AutoResetEvent _windowReady = new(false);
     private readonly WndProcDelegate _wndProc;
     private readonly Thread _thread;
     private readonly string _sessionToken;
-    private bool _disposed;
+    private readonly Action<string>? _diagnosticLog;
+    private int _disposed;
     private nint _windowHandle;
     private uint _threadId;
 
-    public ModuleMessageClient(Action<ModuleEvent> eventHandler, string sessionToken)
+    public ModuleMessageClient(
+        Action<ModuleEvent> eventHandler,
+        string sessionToken,
+        Action<string>? diagnosticLog = null)
     {
         EventHandler = eventHandler;
         _sessionToken = sessionToken;
+        _diagnosticLog = diagnosticLog;
         _wndProc = WindowProc;
         _thread = new Thread(MessageThreadMain)
         {
@@ -62,8 +75,26 @@ internal sealed unsafe class ModuleMessageClient : IDisposable
             _windowReady.Set();
 
             MSG message;
-            while (GetMessageW(&message, nint.Zero, 0, 0))
+            while (true)
             {
+                var result = GetMessageW(&message, nint.Zero, 0, 0);
+
+                // GetMessageW returns int, not BOOL: -1 is an error and 0 is
+                // WM_QUIT. Treating -1 as "message available" spins the loop on
+                // an uninitialized MSG and hides the real failure.
+                if (result == 0)
+                {
+                    break;
+                }
+
+                if (result == -1)
+                {
+                    var error = Marshal.GetLastWin32Error();
+                    _diagnosticLog?.Invoke(
+                        $"UI module message loop stopped: GetMessageW failed with Win32 error {error}.");
+                    break;
+                }
+
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -110,7 +141,17 @@ internal sealed unsafe class ModuleMessageClient : IDisposable
                 throw new InvalidOperationException($"CreateWindowExW failed. Win32={Marshal.GetLastWin32Error()}");
             }
 
-            _ = ChangeWindowMessageFilter(ModuleMessageProtocol.WmCopyData, MsgfltAdd);
+            // The module runs at the target's integrity level; when that level
+            // is higher than the UI's, WM_COPYDATA is filtered by UIPI. A
+            // silent failure here shows up later as "no events arrive", so it
+            // is reported with the Win32 code.
+            if (!ChangeWindowMessageFilter(ModuleMessageProtocol.WmCopyData, MsgfltAdd))
+            {
+                var error = Marshal.GetLastWin32Error();
+                _diagnosticLog?.Invoke(
+                    $"ChangeWindowMessageFilter(WM_COPYDATA) failed with Win32 error {error}. " +
+                    "Module events from a higher-integrity target may never reach this window.");
+            }
 
             return handle;
         }
@@ -120,7 +161,7 @@ internal sealed unsafe class ModuleMessageClient : IDisposable
     {
         if (msg == ModuleMessageProtocol.WmCopyData)
         {
-            return HandleCopyData(lParam) ? 1 : 0;
+            return HandleCopyData(lParam) ? ModuleCommandResponses.Accepted : ModuleCommandResponses.Rejected;
         }
 
         if (msg == WmClose)
@@ -141,19 +182,48 @@ internal sealed unsafe class ModuleMessageClient : IDisposable
     private bool HandleCopyData(nint lParam)
     {
         var copyData = Marshal.PtrToStructure<COPYDATASTRUCT>(lParam);
-        if (copyData.dwData != ModuleMessageProtocol.EventDataId || copyData.cbData <= 2 || copyData.lpData == nint.Zero)
+        if (copyData.dwData != ModuleMessageProtocol.EventDataId
+            || copyData.lpData == nint.Zero
+            || !ModuleMessageProtocol.IsValidPayloadByteCount(copyData.cbData))
         {
             return false;
         }
 
-        var payload = Marshal.PtrToStringUni(copyData.lpData, (copyData.cbData / 2) - 1);
+        var bytes = new byte[copyData.cbData];
+        Marshal.Copy(copyData.lpData, bytes, 0, copyData.cbData);
+
+        if (!TryDecodeEventPayload(bytes, _sessionToken, out var moduleEvent))
+        {
+            return false;
+        }
+
+        EventHandler(moduleEvent);
+        return true;
+    }
+
+    /// <summary>
+    /// Decodes one event payload: a NUL-terminated UTF-16 string carrying the
+    /// session token, event name, text, optional running flag, and optional pid.
+    /// Returns false for a wrong token, a malformed frame, or an out-of-range
+    /// byte count, so a stale or hostile sender cannot reach the event handler.
+    /// </summary>
+    internal static bool TryDecodeEventPayload(byte[] utf16Bytes, string expectedToken, out ModuleEvent moduleEvent)
+    {
+        moduleEvent = null!;
+        if (utf16Bytes is null || utf16Bytes.Length < 4
+            || !ModuleMessageProtocol.IsValidPayloadByteCount(utf16Bytes.Length))
+        {
+            return false;
+        }
+
+        var payload = Encoding.Unicode.GetString(utf16Bytes, 0, utf16Bytes.Length - 2);
         if (string.IsNullOrWhiteSpace(payload) || !ModuleMessageProtocol.TryParse(payload, out var values))
         {
             return false;
         }
 
         if (!values.TryGetValue("sessionToken", out var eventToken)
-            || !eventToken.Equals(_sessionToken, StringComparison.Ordinal))
+            || !eventToken.Equals(expectedToken, StringComparison.Ordinal))
         {
             return false;
         }
@@ -163,11 +233,11 @@ internal sealed unsafe class ModuleMessageClient : IDisposable
         bool? running = values.TryGetValue("running", out _)
             ? ModuleMessageProtocol.GetBool(values, "running")
             : null;
-        var pid = values.TryGetValue("pid", out var rawPid) && int.TryParse(rawPid, out var parsedPid)
+        var processId = values.TryGetValue("pid", out var rawPid) && int.TryParse(rawPid, out var parsedPid)
             ? parsedPid
             : default(int?);
 
-        EventHandler(new ModuleEvent(eventName, text, running, pid));
+        moduleEvent = new ModuleEvent(eventName, text, running, processId);
         return true;
     }
 
@@ -181,7 +251,21 @@ internal sealed unsafe class ModuleMessageClient : IDisposable
         var timeoutMs = timeout is null
             ? CopyDataTimeoutMs
             : (uint)Math.Clamp(timeout.Value.TotalMilliseconds, 1, uint.MaxValue);
+
+        // One UTF-16 code unit per char plus the terminator. Rejecting an
+        // oversized payload before encoding keeps a bad config or log path from
+        // becoming an unbounded allocation.
+        if (payload.Length >= ModuleMessageProtocol.MaxPayloadBytes / 2)
+        {
+            return new ModuleCommandSendResult(false, nint.Zero, ErrorInsufficientBuffer);
+        }
+
         var bytes = Encoding.Unicode.GetBytes(payload + '\0');
+        if (!ModuleMessageProtocol.IsValidPayloadByteCount(bytes.Length))
+        {
+            return new ModuleCommandSendResult(false, nint.Zero, ErrorInsufficientBuffer);
+        }
+
         fixed (byte* bytesPtr = bytes)
         {
             var copyData = new COPYDATASTRUCT
@@ -205,26 +289,52 @@ internal sealed unsafe class ModuleMessageClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// True when the dispose call came from a different thread than the message
+    /// loop, which is the only case where the synchronous WM_CLOSE handshake
+    /// cannot deadlock on itself.
+    /// </summary>
+    internal static bool CanSendCloseFromCurrentThread(uint ownerThreadId, uint currentThreadId)
+    {
+        return ownerThreadId != 0 && currentThreadId != 0 && ownerThreadId != currentThreadId;
+    }
+
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) == 1)
         {
             return;
         }
 
-        _disposed = true;
-        if (_windowHandle != nint.Zero)
-        {
-            _ = SendMessageW(_windowHandle, WmClose, nint.Zero, nint.Zero);
-        }
-        else if (_threadId != 0)
-        {
-            _ = PostThreadMessageW(_threadId, WmNull, nint.Zero, nint.Zero);
-        }
+        var ownerThreadId = _threadId;
+        var currentThreadId = GetCurrentThreadId();
 
-        if (!_thread.Join(TimeSpan.FromSeconds(2)) && _threadId != 0)
+        if (CanSendCloseFromCurrentThread(ownerThreadId, currentThreadId))
         {
-            _ = PostThreadMessageW(_threadId, WmNull, nint.Zero, nint.Zero);
+            if (_windowHandle != nint.Zero)
+            {
+                _ = PostMessageW(_windowHandle, WmClose, nint.Zero, nint.Zero);
+            }
+            else
+            {
+                _ = PostThreadMessageW(ownerThreadId, WmNull, nint.Zero, nint.Zero);
+            }
+
+            if (!_thread.Join(TimeSpan.FromSeconds(2)))
+            {
+                // WM_QUIT is the only remaining way to end the pump; the thread
+                // is a background thread, so a stuck loop cannot keep the UI
+                // process alive.
+                _ = PostThreadMessageW(ownerThreadId, WmNull, nint.Zero, nint.Zero);
+                _diagnosticLog?.Invoke(
+                    "UI module message thread did not stop within 2 seconds of WM_CLOSE; posted WM_QUIT.");
+            }
+        }
+        else if (ownerThreadId == currentThreadId && _windowHandle != nint.Zero)
+        {
+            // Disposing from the message thread itself: SendMessageW(WM_CLOSE)
+            // would wait for the very thread that is blocked in it.
+            DestroyWindow(_windowHandle);
         }
 
         _windowReady.Dispose();
@@ -310,8 +420,7 @@ internal sealed unsafe class ModuleMessageClient : IDisposable
     private static extern void PostQuitMessage(int nExitCode);
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetMessageW(MSG* lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+    private static extern int GetMessageW(MSG* lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -337,7 +446,8 @@ internal sealed unsafe class ModuleMessageClient : IDisposable
         out nint lpdwResult);
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
-    private static extern nint SendMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -346,11 +456,11 @@ internal sealed unsafe class ModuleMessageClient : IDisposable
 
 internal readonly record struct ModuleCommandSendResult(bool Delivered, nint Response, int Win32Error)
 {
-    public bool Accepted => Delivered && Response == 1;
+    public bool Accepted => Delivered && Response == ModuleCommandResponses.Accepted;
 
-    public bool RetryLater => Delivered && Response == 2;
+    public bool RetryLater => Delivered && Response == ModuleCommandResponses.RetryLater;
 
-    public bool AlreadyRunning => Delivered && Response == 3;
+    public bool AlreadyRunning => Delivered && Response == ModuleCommandResponses.AlreadyRunning;
 }
 
 public sealed record ModuleEvent(string EventName, string Text, bool? Running, int? ProcessId);

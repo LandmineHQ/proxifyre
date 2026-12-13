@@ -372,7 +372,7 @@ with the stored original bytes. The installed DLL is never opened for writing.
 
 ## UI Monitoring
 
-The Settings tab exposes the UU runtime patch through
+The left-rail Settings page (`Ctrl+6`) exposes the UU runtime patch through
 `enableUuWhitelistPatch` in `app-config.json`.
 
 - The UI reports whether `local_proxy.dll` is original, partially patched, or
@@ -385,8 +385,9 @@ The Settings tab exposes the UU runtime patch through
   elevation before inspecting or changing UU memory.
 - A normal UI shutdown restores the patch if that UI session applied it.
 
-The same Settings tab exposes the `detailed` logging switch. It defaults to
-off and is applied to the running relay without restarting it.
+The same Settings page exposes the `detailed` logging switch. It defaults to
+off. Saving sends a reload to a running module; when that reload is accepted,
+the relay applies the setting without restarting its packet-processing state.
 
 ## Offline Patch Script
 

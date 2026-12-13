@@ -1,36 +1,222 @@
 <UserControl x:Class="ProxiFyre.LogsTab"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:ProxiFyre"
+             Background="Transparent">
     <UserControl.Resources>
-        <SolidColorBrush x:Key="BorderBrush" Color="#D8DEE8" />
-
-        <Style TargetType="ListBox">
-            <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
-            <Setter Property="BorderThickness" Value="1" />
-            <Setter Property="Padding" Value="0" />
-        </Style>
+        <local:ToneBrushConverter x:Key="LogToneBrush" />
+        <local:ToneSurfaceBrushConverter x:Key="LogToneSurface" />
     </UserControl.Resources>
 
-    <Grid Margin="12">
-        <ListBox x:Name="LogList"
-                 FontFamily="Consolas"
-                 FontSize="12"
-                 SelectionMode="Extended"
-                 ScrollViewer.CanContentScroll="True"
-                 VirtualizingPanel.IsVirtualizing="True"
-                 VirtualizingPanel.VirtualizationMode="Recycling"
-                 PreviewKeyDown="LogList_PreviewKeyDown">
-            <ListBox.ContextMenu>
-                <ContextMenu>
-                    <MenuItem Header="复制选中行" Click="CopySelectedMenuItem_Click" />
-                    <MenuItem Header="复制全部日志" Click="CopyAllMenuItem_Click" />
-                </ContextMenu>
-            </ListBox.ContextMenu>
-            <ListBox.ItemsPanel>
-                <ItemsPanelTemplate>
-                    <VirtualizingStackPanel />
-                </ItemsPanelTemplate>
-            </ListBox.ItemsPanel>
-        </ListBox>
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Title strip -->
+        <Grid Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="日志"
+                           Style="{StaticResource ConsolePageTitleStyle}" />
+                <TextBlock Text="{Binding FilterSummary}"
+                           Style="{StaticResource ConsoleCaptionStyle}"
+                           Margin="0,2,0,0" />
+            </StackPanel>
+            <StackPanel Grid.Column="1"
+                        Orientation="Horizontal"
+                        VerticalAlignment="Center">
+                <Border Style="{StaticResource ConsoleStatusPillStyle}"
+                        Background="{StaticResource ConsoleWarningSurfaceBrush}"
+                        Margin="0,0,6,0"
+                        AutomationProperties.Name="警告数量">
+                    <TextBlock Text="{Binding WarnCount, StringFormat=WARN {0}}"
+                               FontFamily="{StaticResource ConsoleMonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{StaticResource ConsoleWarningBrush}" />
+                </Border>
+                <Border Style="{StaticResource ConsoleStatusPillStyle}"
+                        Background="{StaticResource ConsoleErrorSurfaceBrush}">
+                    <TextBlock Text="{Binding ErrorCount, StringFormat=ERROR {0}}"
+                               FontFamily="{StaticResource ConsoleMonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{StaticResource ConsoleErrorBrush}" />
+                </Border>
+            </StackPanel>
+        </Grid>
+
+        <!-- Filters -->
+        <Border Grid.Row="1"
+                Style="{StaticResource ConsoleSubPanelStyle}"
+                Padding="8"
+                Margin="0,0,0,8">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="8" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="8" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="8" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <ComboBox x:Name="LevelCombo"
+                          Grid.Column="0"
+                          Width="130"
+                          ItemsSource="{Binding LevelChoices}"
+                          SelectedItem="{Binding SelectedLevel, Mode=TwoWay}"
+                          AutomationProperties.Name="日志级别筛选"
+                          ToolTip="按最低级别过滤；「仅 Error」只显示 ERROR。" />
+
+                <ComboBox x:Name="CategoryCombo"
+                          Grid.Column="2"
+                          Width="140"
+                          ItemsSource="{Binding Categories}"
+                          SelectedItem="{Binding SelectedCategory, Mode=TwoWay}"
+                          AutomationProperties.Name="日志类别筛选"
+                          ToolTip="按日志类别过滤。类别来自日志行内解析出的 token。" />
+
+                <TextBox x:Name="SearchBox"
+                         Grid.Column="4"
+                         Text="{Binding SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                         AutomationProperties.Name="日志搜索"
+                         ToolTip="在可见日志文本中不区分大小写搜索。Ctrl+F 聚焦此框。" />
+
+                <ToggleButton x:Name="AutoScrollToggle"
+                              Grid.Column="6"
+                              Style="{StaticResource ConsoleFilterToggleStyle}"
+                              IsChecked="{Binding AutoScroll, Mode=TwoWay}"
+                              Content="自动滚动"
+                              AutomationProperties.Name="暂停或恢复自动滚动"
+                              ToolTip="关闭后不再自动跳到最新行，便于阅读历史日志。" />
+
+                <Button Grid.Column="7"
+                        Style="{StaticResource ConsoleButtonStyle}"
+                        Content="复制可见"
+                        Click="CopyVisibleButton_Click"
+                        Margin="4,0,0,0"
+                        AutomationProperties.Name="复制可见日志"
+                        ToolTip="把当前筛选和搜索命中的日志行复制到剪贴板。" />
+
+                <Button Grid.Column="8"
+                        Style="{StaticResource ConsoleButtonStyle}"
+                        Content="打开日志目录"
+                        Click="OpenLogDirectoryButton_Click"
+                        Margin="4,0,0,0"
+                        IsEnabled="{Binding CanOpenLogDirectory}"
+                        AutomationProperties.Name="打开日志目录"
+                        ToolTip="{Binding LogDirectoryTooltip}" />
+
+                <Button Grid.Column="9"
+                        Style="{StaticResource ConsoleLinkButtonStyle}"
+                        Content="清除筛选"
+                        Click="ClearFiltersButton_Click"
+                        Margin="4,0,0,0"
+                        AutomationProperties.Name="清除日志筛选"
+                        ToolTip="恢复全部级别、全部类别并清空搜索文本。" />
+            </Grid>
+        </Border>
+
+        <!-- Log list. The host assigns Logs.ItemsSource directly, so this
+             ListBox keeps an ItemsSource contract instead of a bound view. -->
+        <Border Grid.Row="2"
+                Style="{StaticResource ConsolePanelStyle}"
+                ClipToBounds="True">
+            <ListBox x:Name="LogList"
+                     Background="{StaticResource ConsolePanelBrush}"
+                     BorderThickness="0"
+                     FontFamily="{StaticResource ConsoleMonoFontFamily}"
+                     FontSize="12"
+                     SelectionMode="Extended"
+                     ScrollViewer.CanContentScroll="True"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     VirtualizingPanel.IsVirtualizing="True"
+                     VirtualizingPanel.VirtualizationMode="Recycling"
+                     PreviewKeyDown="LogList_PreviewKeyDown"
+                     AutomationProperties.Name="日志列表"
+                     AutomationProperties.HelpText="使用上下方向键移动，Ctrl+C 复制选中行。">
+                <ListBox.ContextMenu>
+                    <ContextMenu>
+                        <MenuItem Header="复制选中行" Click="CopySelectedMenuItem_Click" />
+                        <MenuItem Header="复制全部可见行" Click="CopyVisibleMenuItem_Click" />
+                    </ContextMenu>
+                </ListBox.ContextMenu>
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem" BasedOn="{StaticResource ConsoleListBoxItemStyle}">
+                        <Setter Property="Padding" Value="0" />
+                        <Setter Property="AutomationProperties.Name" Value="{Binding RawText}" />
+                    </Style>
+                </ListBox.ItemContainerStyle>
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <Grid Margin="6,1">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="4" />
+                                <ColumnDefinition Width="6" />
+                                <ColumnDefinition Width="58" />
+                                <ColumnDefinition Width="54" />
+                                <ColumnDefinition Width="88" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Level colour bar, not a row background, so long
+                                 sessions stay readable in a light theme. -->
+                            <Border Grid.Column="0"
+                                    Width="3"
+                                    CornerRadius="2"
+                                    Background="{Binding LevelTone, Converter={StaticResource LogToneBrush}}" />
+                            <TextBlock Grid.Column="2"
+                                       Text="{Binding TimestampText}"
+                                       FontFamily="{StaticResource ConsoleMonoFontFamily}"
+                                       FontSize="12"
+                                       Foreground="{StaticResource ConsoleMutedTextBrush}"
+                                       VerticalAlignment="Top" />
+                            <TextBlock Grid.Column="3"
+                                       Text="{Binding LevelText}"
+                                       FontFamily="{StaticResource ConsoleMonoFontFamily}"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       Foreground="{Binding LevelTone, Converter={StaticResource LogToneBrush}}"
+                                       VerticalAlignment="Top" />
+                            <TextBlock Grid.Column="4"
+                                       Text="{Binding Category}"
+                                       FontFamily="{StaticResource ConsoleMonoFontFamily}"
+                                       FontSize="11"
+                                       Foreground="{StaticResource ConsoleMutedTextBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Top" />
+                            <TextBlock Grid.Column="5"
+                                       Text="{Binding Message}"
+                                       FontFamily="{StaticResource ConsoleMonoFontFamily}"
+                                       FontSize="12"
+                                       Foreground="{StaticResource ConsoleTextBrush}"
+                                       TextWrapping="Wrap" />
+                        </Grid>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </Border>
+
+        <!-- Footer -->
+        <DockPanel Grid.Row="3" Margin="0,8,0,0" LastChildFill="False">
+            <TextBlock Text="{Binding ScrollStateText}"
+                       Style="{StaticResource ConsoleCaptionStyle}"
+                       DockPanel.Dock="Left"
+                       VerticalAlignment="Center" />
+            <TextBlock Text="{Binding CounterText}"
+                       Style="{StaticResource ConsoleCaptionStyle}"
+                       DockPanel.Dock="Right"
+                       VerticalAlignment="Center" />
+        </DockPanel>
     </Grid>
 </UserControl>

@@ -15,6 +15,48 @@ internal static class NetworkInterfaceIndexResolver
     private static readonly ConcurrentDictionary<IPAddress, CachedInterfaceIndex> LocalAddressIndexCache = new();
     private static readonly ConcurrentDictionary<IPAddress, CachedInterfaceIndex> BestInterfaceIndexCache = new();
     private static readonly ConcurrentDictionary<MtuCacheKey, CachedMtu> MtuCache = new();
+    private static readonly ConcurrentDictionary<string, long> DiagnosticTimes = new();
+    private static Action<string>? _diagnosticSink;
+
+    /// <summary>
+    /// Routes interface-resolution failures to the owning component's warning
+    /// log. Interface enumeration throws <see cref="NetworkInformationException"/> when
+    /// the IP Helper service is restarting or a virtual adapter is removed; the
+    /// flow then falls back to direct pass-through, and that degradation must be
+    /// visible instead of looking like a normally unknown interface index.
+    /// </summary>
+    public static void SetDiagnosticSink(Action<string>? sink)
+    {
+        _diagnosticSink = sink;
+    }
+
+    private static void ReportFailure(string operation, Exception exception)
+    {
+        var sink = _diagnosticSink;
+        if (sink is null)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        if (DiagnosticTimes.TryGetValue(operation, out var last) && now - last < 10000)
+        {
+            return;
+        }
+
+        DiagnosticTimes[operation] = now;
+        try
+        {
+            sink(
+                $"Network interface {operation} failed; the affected flow falls back to direct pass-through. " +
+                $"{exception.GetType().Name}: {exception.Message}");
+        }
+        catch
+        {
+            // A diagnostic sink must never break packet handling.
+        }
+    }
+
 
     public static int FindAdapterIndex(string adapterName, ReadOnlySpan<byte> macAddress)
     {
@@ -51,8 +93,9 @@ internal static class NetworkInterfaceIndexResolver
 
             return TryReadIndex(() => properties.GetIPv6Properties().Index, out index);
         }
-        catch (NetworkInformationException)
+        catch (NetworkInformationException ex)
         {
+            ReportFailure("index lookup", ex);
             index = 0;
             return false;
         }
@@ -97,20 +140,20 @@ internal static class NetworkInterfaceIndexResolver
                 }
             }
         }
-        catch (NetworkInformationException)
+        catch (NetworkInformationException ex)
         {
+            ReportFailure("MTU cache priming", ex);
         }
     }
 
     private static int TryGetMtuCore(int interfaceIndex, AddressFamily addressFamily)
     {
+        // The interface index is compared per family first. On a dual-stack adapter the
+        // IPv4 and IPv6 indices are usually equal, but a tunnel or an adapter that only
+        // has one family can report a different pair, and matching the wrong one would
+        // size the ICMP next-hop-MTU report from the wrong link.
         foreach (var networkInterface in NetworkInterface.GetAllNetworkInterfaces())
         {
-            if (!TryGetIndex(networkInterface, out var index) || index != interfaceIndex)
-            {
-                continue;
-            }
-
             IPInterfaceProperties properties;
             try
             {
@@ -121,53 +164,82 @@ internal static class NetworkInterfaceIndexResolver
                 continue;
             }
 
-            if (addressFamily == AddressFamily.InterNetwork)
+            if (ReadIndex(properties, addressFamily) != interfaceIndex)
             {
-                try
-                {
-                    var mtu = properties.GetIPv4Properties()?.Mtu ?? 0;
-                    if (mtu > 0)
-                    {
-                        return mtu;
-                    }
-                }
-                catch (NetworkInformationException)
-                {
-                }
-
-                try
-                {
-                    return properties.GetIPv6Properties()?.Mtu ?? 0;
-                }
-                catch (NetworkInformationException)
-                {
-                    return 0;
-                }
+                continue;
             }
 
+            var mtu = ReadMtu(properties, addressFamily);
+            if (mtu > 0)
+            {
+                return mtu;
+            }
+        }
+
+        // No adapter matched the requested family's index. Fall back to the other
+        // family's view of the same adapter, which is the best available estimate when
+        // the family has no index of its own on that interface.
+        var otherFamily = addressFamily == AddressFamily.InterNetwork
+            ? AddressFamily.InterNetworkV6
+            : AddressFamily.InterNetwork;
+        foreach (var networkInterface in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            IPInterfaceProperties properties;
             try
             {
-                var mtu = properties.GetIPv6Properties()?.Mtu ?? 0;
-                if (mtu > 0)
-                {
-                    return mtu;
-                }
+                properties = networkInterface.GetIPProperties();
             }
             catch (NetworkInformationException)
             {
+                continue;
             }
 
-            try
+            if (ReadIndex(properties, otherFamily) != interfaceIndex)
             {
-                return properties.GetIPv4Properties()?.Mtu ?? 0;
+                continue;
             }
-            catch (NetworkInformationException)
+
+            var mtu = ReadMtu(properties, addressFamily);
+            if (mtu == 0)
             {
-                return 0;
+                mtu = ReadMtu(properties, otherFamily);
+            }
+
+            if (mtu > 0)
+            {
+                return mtu;
             }
         }
 
         return 0;
+    }
+
+    private static int ReadIndex(IPInterfaceProperties properties, AddressFamily addressFamily)
+    {
+        try
+        {
+            return addressFamily == AddressFamily.InterNetwork
+                ? properties.GetIPv4Properties()?.Index ?? 0
+                : properties.GetIPv6Properties()?.Index ?? 0;
+        }
+        catch (NetworkInformationException)
+        {
+            return 0;
+        }
+    }
+
+    private static int ReadMtu(IPInterfaceProperties properties, AddressFamily addressFamily)
+    {
+        try
+        {
+            return addressFamily == AddressFamily.InterNetwork
+                ? properties.GetIPv4Properties()?.Mtu ?? 0
+                : properties.GetIPv6Properties()?.Mtu ?? 0;
+        }
+        catch (NetworkInformationException)
+        {
+            return 0;
+        }
     }
 
     public static int FindBestInterfaceIndex(IPAddress remoteAddress)
@@ -201,6 +273,11 @@ internal static class NetworkInterfaceIndexResolver
 
     private static int FindInterfaceIndexForLocalAddressCore(IPAddress localAddress)
     {
+        // One buffer outside the loops: a stackalloc inside a candidate loop is
+        // unbounded in principle, and the interface count is not bounded by code.
+        Span<byte> candidate = stackalloc byte[16];
+        Span<byte> target = stackalloc byte[16];
+        var hasTarget = localAddress.TryWriteBytes(target, out var targetLength);
         foreach (var networkInterface in NetworkInterface.GetAllNetworkInterfaces())
         {
             if (networkInterface.OperationalStatus != OperationalStatus.Up)
@@ -220,9 +297,15 @@ internal static class NetworkInterfaceIndexResolver
 
             foreach (var unicast in properties.UnicastAddresses)
             {
-                if (unicast.Address.AddressFamily != localAddress.AddressFamily
-                    || !unicast.Address.GetAddressBytes().AsSpan()
-                        .SequenceEqual(localAddress.GetAddressBytes()))
+                if (unicast.Address.AddressFamily != localAddress.AddressFamily)
+                {
+                    continue;
+                }
+
+                if (!hasTarget
+                    || !unicast.Address.TryWriteBytes(candidate, out var candidateLength)
+                    || candidateLength != targetLength
+                    || !candidate[..candidateLength].SequenceEqual(target[..targetLength]))
                 {
                     continue;
                 }
@@ -326,7 +409,7 @@ internal static class NetworkInterfaceIndexResolver
             BinaryPrimitives.WriteUInt16LittleEndian(
                 socketAddress.AsSpan(0, 2),
                 (ushort)AddressFamily.InterNetwork);
-            address.GetAddressBytes().CopyTo(socketAddress, 4);
+            _ = address.TryWriteBytes(socketAddress.AsSpan(4), out _);
             return socketAddress;
         }
 
@@ -336,7 +419,7 @@ internal static class NetworkInterfaceIndexResolver
             BinaryPrimitives.WriteUInt16LittleEndian(
                 socketAddress.AsSpan(0, 2),
                 (ushort)AddressFamily.InterNetworkV6);
-            address.GetAddressBytes().CopyTo(socketAddress, 8);
+            _ = address.TryWriteBytes(socketAddress.AsSpan(8), out _);
             BinaryPrimitives.WriteUInt32LittleEndian(
                 socketAddress.AsSpan(24, 4),
                 unchecked((uint)address.ScopeId));

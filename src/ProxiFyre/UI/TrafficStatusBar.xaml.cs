@@ -4,15 +4,21 @@ namespace ProxiFyre;
 
 public partial class TrafficStatusBar : UserControl
 {
+    private TrafficSummaryViewModel? _viewModel;
+
     public TrafficStatusBar()
     {
         InitializeComponent();
     }
 
-    public void SetTrafficStatus(string uploadText, string downloadText, string? tooltip = null)
+    internal void Attach(TrafficSummaryViewModel viewModel)
     {
-        TrafficUploadText.Text = uploadText;
-        TrafficDownloadText.Text = downloadText;
-        ToolTip = tooltip;
+        _viewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        DataContext = viewModel;
+    }
+
+    internal void Refresh()
+    {
+        _viewModel?.Refresh();
     }
 }

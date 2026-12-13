@@ -47,12 +47,30 @@ jobs:
         shell: pwsh
         run: .\scripts\proxifyre.ps1 test packet-selftest -Configuration Release
 
+      - name: Run module control plane self-test
+        shell: pwsh
+        run: .\scripts\proxifyre.ps1 test module-selftest -Configuration Release
+
+      - name: Run host orchestration self-test
+        shell: pwsh
+        run: .\scripts\proxifyre.ps1 test host-selftest -Configuration Release
+
       - name: Run protocol self-tests
         shell: pwsh
         run: |
           .\scripts\proxifyre.ps1 test tcp-selftest -Configuration Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\scripts\proxifyre.ps1 test udp-selftest -Configuration Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run state and telemetry self-tests
+        shell: pwsh
+        run: |
+          .\scripts\proxifyre.ps1 test connection-selftest -Configuration Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\proxifyre.ps1 test ui-selftest -Configuration Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\proxifyre.ps1 test traffic-telemetry -Configuration Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package Windows release

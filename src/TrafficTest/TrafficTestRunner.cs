@@ -41,9 +41,45 @@ internal static class TrafficTestRunner
                 return await TrafficTelemetryDiagnostic.RunAsync(telemetryCts.Token);
             }
 
+            if (args.Length > 0
+                && (args[0].Equals("connection-registry-selftest", StringComparison.OrdinalIgnoreCase)
+                    || args[0].Equals("connection-selftest", StringComparison.OrdinalIgnoreCase)))
+            {
+                return ConnectionRegistrySelfTest.Run();
+            }
+
             if (args.Length > 0 && args[0].Equals("packet-selftest", StringComparison.OrdinalIgnoreCase))
             {
                 return PacketSelfTest.Run();
+            }
+
+            if (args.Length > 0 && args[0].Equals("module-selftest", StringComparison.OrdinalIgnoreCase))
+            {
+                return ModulePipelineSelfTest.Run();
+            }
+
+            if (args.Length > 0 && args[0].Equals("host-selftest", StringComparison.OrdinalIgnoreCase))
+            {
+                return HostPipelineSelfTest.Run();
+            }
+
+            if (args.Length > 0 && args[0].Equals("ui-selftest", StringComparison.OrdinalIgnoreCase))
+            {
+                // View models first: they carry no Win32 dependency and their
+                // failures are precise. The startup pass then parses the real
+                // XAML, which is what a Release launch actually executes.
+                var viewModelExit = await UiViewModelSelfTest.RunAsync();
+                if (viewModelExit != 0)
+                {
+                    return viewModelExit;
+                }
+
+                return UiStartupSelfTest.Run();
+            }
+
+            if (args.Length > 0 && args[0].Equals("udp-loopback-probe", StringComparison.OrdinalIgnoreCase))
+            {
+                return UdpLoopbackProbe.Run();
             }
 
             if (args.Length > 0 && args[0].Equals("udp-selftest", StringComparison.OrdinalIgnoreCase))

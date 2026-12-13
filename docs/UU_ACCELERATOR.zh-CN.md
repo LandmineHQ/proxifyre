@@ -322,8 +322,8 @@ DLL 永远不会以写入方式打开。
 
 ## 界面监控
 
-Settings 页通过 `app-config.json` 中的 `enableUuWhitelistPatch` 控制 UU
-运行时补丁。
+左侧导航的设置页（Ctrl+6）通过 `app-config.json` 中的
+`enableUuWhitelistPatch` 控制 UU 运行时补丁。
 
 - 界面会报告 `local_proxy.dll` 的状态：原始、部分修补或完全修补。
 - 打开开关并确认后应用补丁。
@@ -334,8 +334,8 @@ Settings 页通过 `app-config.json` 中的 `enableUuWhitelistPatch` 控制 UU
   `runas` 请求提升权限。
 - ProxiFyre 正常关闭且当前界面会话应用过补丁时，退出前恢复原始字节。
 
-同一 Settings 页还提供 `detailed` 日志开关。该开关默认关闭，并可在不重启
-中继的情况下应用。
+同一设置页还提供 `detailed` 日志开关，默认关闭。保存后会向已载入模组
+发送重载命令；该命令被接受后，中继无需重启报文处理状态即可应用新设置。
 
 ## 离线补丁脚本
 

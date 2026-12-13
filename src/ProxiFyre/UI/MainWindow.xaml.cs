@@ -15,12 +15,11 @@ namespace ProxiFyre;
 public partial class MainWindow : Window
 {
     private const string DefaultSourceUrl = "https://github.com/LandmineHQ/proxifyre";
-    private const int MaxUiLogEntries = 1000;
     private const int SwRestore = 9;
+    private const int LogPageCapacity = 1000;
 
     private readonly ApplicationRulesManager _rulesManager = new();
     private readonly ObservableCollection<string> _logs = [];
-    private readonly object _uiLogSync = new();
     private readonly ConfigurationStore _configurationStore = new(Path.Combine(AppContext.BaseDirectory, "app-config.json"));
     private readonly SettingsViewModel _settingsViewModel = new();
     private readonly Lazy<UuRuntimePatcher> _uuRuntimePatcher = new(() => new UuRuntimePatcher());
@@ -31,15 +30,27 @@ public partial class MainWindow : Window
     private readonly SemaphoreSlim _uuPatchOperationGate = new(1, 1);
     private readonly AotModuleController _moduleController;
     private readonly Forms.NotifyIcon _trayIcon;
-    private readonly string _uiLogPath = Path.Combine(AppContext.BaseDirectory, "proxifyre-ui.log");
-    private readonly StreamWriter _uiLogWriter;
+    private readonly string _logPath = Path.Combine(AppContext.BaseDirectory, "proxifyre-core.log");
+    private readonly CoreLogger? _logger;
     private readonly TrafficTelemetryServer _telemetryServer;
+    private readonly object _stopSignalSync = new();
+    private TaskCompletionSource<bool>? _relayStoppedSignal;
     private bool _hasShownTrayHint;
     private bool _hasCheckedForUpdates;
     private bool _isAnnouncementDismissed;
     private bool _uuPatchDesired;
     private bool _uuPatchAppliedByCurrentSession;
     private string _sourceUrl = DefaultSourceUrl;
+    private string? _lastSinkError;
+    private long _lastDroppedRecords;
+    private bool _uiResourcesReleased;
+
+    /// <summary>
+    /// The rule entry bar now lives on the Application Rules page. Forward the
+    /// page's single instance so every existing core-process-name read, save and
+    /// request handler in this class keeps addressing the one control.
+    /// </summary>
+    private RuleEntryBar RuleEntry => Tabs.RuleEntry;
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -53,14 +64,23 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _uuMonitorTimer.Tick += UuMonitorTimer_Tick;
-        _uiLogWriter = CreateUiLogWriter(_uiLogPath);
-        _telemetryServer = new TrafficTelemetryServer(
-            snapshot => Dispatcher.InvokeAsync(() => UpdateTrafficStatus(snapshot)),
-            AppendLog);
-        _telemetryServer.Start();
+
+        // One structured logger owns the file. A failure to open it must not
+        // prevent the console from starting, but it must be visible instead of
+        // silently dropping every log line.
+        if (!CoreLogger.TryCreate(_logPath, out _logger, out var logError))
+        {
+            _lastSinkError = logError;
+        }
+
         _trayIcon = CreateTrayIcon();
         Tabs.Apps.ItemsSource = _rulesManager.View;
-        Tabs.Logs.ItemsSource = _logs;
+
+        // One explicit source for the log projection. The structured records the
+        // host writes are appended as typed lines, so level, category and detail
+        // survive filtering and copying instead of being re-parsed from text.
+        Tabs.AttachLogSource(_logs);
+        Tabs.SetLogDirectory(Path.GetDirectoryName(_logPath));
         Tabs.SetSettingsViewModel(_settingsViewModel);
         Tabs.SetConfigPath(_configurationStore.Path);
         Tabs.SearchChanged += (_, _) => _rulesManager.SetSearchText(Tabs.SearchText);
@@ -70,26 +90,50 @@ public partial class MainWindow : Window
         Tabs.ReloadRequested += (_, _) => ReloadConfigFromUi();
         Tabs.UuPatchToggleRequested += Tabs_UuPatchToggleRequested;
         Tabs.DetailedLoggingToggleRequested += Tabs_DetailedLoggingToggleRequested;
+        Tabs.Overview.RelayLog = AppendWarning;
         Header.OpenSourceRequested += (_, _) => OpenSource();
-        Header.StartStopRequested += Header_StartStopRequested;
         Announcement.DismissRequested += (_, _) => DismissAnnouncement();
         RuleEntry.AddRuleRequested += (_, e) => AddApp(e.Text);
         RuleEntry.BrowseApplicationRequested += (_, _) => BrowseApplication();
         RuleEntry.BrowseDirectoryRequested += (_, _) => BrowseDirectory();
         RuleEntry.CoreProcessNameChanged += (_, _) => SaveCoreProcessName();
         RuleEntry.CoreProcessName = AppConfiguration.DefaultCoreProcessName;
+        _telemetryServer = new TrafficTelemetryServer(
+            summary => Dispatcher.InvokeAsync(() => Tabs.ConnectionTelemetry.ApplySummary(summary)),
+            AppendLog,
+            onConnectionBatch: batch => Dispatcher.InvokeAsync(() => ApplyConnectionBatch(batch)));
+        _telemetryServer.Start();
         _moduleController = new AotModuleController(_configurationStore, AppendLog, moduleEvent =>
         {
             Dispatcher.InvokeAsync(() => ApplyModuleEvent(moduleEvent));
         },
+        moduleLogPath: _logPath,
         telemetryPipeName: _telemetryServer.PipeName,
         warningLog: AppendWarning);
+        Tabs.SetRelayHandlers(StartRelayFromUiAsync, StopRelayFromUiAsync);
+
+        if (_logger is null)
+        {
+            var message =
+                $"日志文件无法打开：{_logPath}。界面日志仍可用，但本次会话不会写入磁盘。" +
+                $"请检查目录权限、磁盘空间或文件占用。原因：{logError}";
+            WriteUiLog(LogLevel.Error, message, LogCategories.Logging, detail: logError);
+            Tabs.RelayControl.AddNote($"日志 sink 不可用：{logError}");
+        }
+        else
+        {
+            _logger.RecordWritten += OnRecordWritten;
+            _logger.Info($"UI log session started: {_logPath} session={_logger.SessionId}", LogCategories.Logging);
+            _logger.Info(
+                $"Process: {Process.GetCurrentProcess().ProcessName} pid={Environment.ProcessId} base={AppContext.BaseDirectory}",
+                LogCategories.Logging);
+            ReportSinkHealth();
+        }
+
         LoadLocalManifestInfo();
         SetVersionStatusChecking();
         UpdateCoreProcessInfo();
         RefreshSettingsInfo();
-        ClearCoreLog();
-        AppendLog($"UI log file: {_uiLogPath}");
         LoadConfig();
         Loaded += MainWindow_Loaded;
     }
@@ -115,15 +159,7 @@ public partial class MainWindow : Window
 
     private async Task DiscoverExistingModuleAsync()
     {
-        Header.StartStopEnabled = false;
-        try
-        {
-            await RefreshExistingModuleAsync(showTargetMissingMessage: true);
-        }
-        finally
-        {
-            Header.StartStopEnabled = true;
-        }
+        await RefreshExistingModuleAsync(showTargetMissingMessage: true);
     }
 
     private async Task<ModuleAttachResult> RefreshExistingModuleAsync(bool showTargetMissingMessage)
@@ -297,17 +333,15 @@ public partial class MainWindow : Window
         Header.SetVersionFailed();
     }
 
-    private void ClearCoreLog()
+    private void ApplyConnectionBatch(TrafficTelemetryBatch batch)
     {
-        var logPath = Path.Combine(AppContext.BaseDirectory, "proxifyre-core.log");
-        try
+        if (batch.IsFull)
         {
-            File.WriteAllText(logPath, string.Empty);
-            AppendLog($"Cleared core log: {logPath}");
+            Tabs.ConnectionTelemetry.ApplyFull(batch.Upserts, batch.RelayEpoch);
         }
-        catch (Exception ex)
+        else
         {
-            AppendWarning($"Failed to clear core log; keeping the existing file: {ex.Message}");
+            Tabs.ConnectionTelemetry.ApplyUpsert(batch.Upserts, batch.Removed, batch.RelayEpoch);
         }
     }
 
@@ -1022,19 +1056,13 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void Header_StartStopRequested(object? sender, EventArgs e)
+    private async Task<RelayStartOutcome> StartRelayFromUiAsync(
+        CancellationToken cancellationToken,
+        IProgress<RelayStartPhase> progress)
     {
-        if (_moduleController.IsRunning)
-        {
-            _moduleController.StopRelay();
-            SetRunning(false);
-            return;
-        }
-
         try
         {
-            Header.StartStopEnabled = false;
-            await RefreshExistingModuleAsync(showTargetMissingMessage: false);
+            await RefreshExistingModuleAsync(showTargetMissingMessage: false).ConfigureAwait(true);
             var result = await _moduleController.LoadAndRunAsync(
                 RuleEntry.CoreProcessName,
                 _rulesManager.BuildEnabledApps(),
@@ -1047,52 +1075,107 @@ public partial class MainWindow : Window
                     }
 
                     return licenseKey;
-                });
-            if (result == ModuleStartResult.Canceled)
-            {
-                return;
-            }
+                },
+                cancellationToken,
+                progress).ConfigureAwait(true);
 
-            Tabs.SetLicenseKey(_configurationStore.GetLicenseKey());
-            UpdateCoreProcessInfo();
+            switch (result)
+            {
+                case ModuleStartResult.Canceled:
+                    return RelayStartOutcome.Canceled("启动已取消：许可证未提供或模组拒绝启动。");
+                case ModuleStartResult.OutcomeUnknown:
+                    return RelayStartOutcome.Unknown(
+                        "RUN 命令已送达，但目标进程未在规定时间内确认结果。",
+                        "模组可能已经开始转发，也可能尚未启动；为避免关闭目标进程正在使用的 WinDivert 句柄，" +
+                        "UI 保留 brokered handles 并等待下一次心跳或模组事件确认。请查看日志页中的 module/relay 记录。");
+                default:
+                    Tabs.SetLicenseKey(_configurationStore.GetLicenseKey());
+                    UpdateCoreProcessInfo();
+                    AppendLog("模组已确认启动。");
+                    return RelayStartOutcome.Started();
+            }
         }
         catch (Exception ex)
         {
-            AppendLog($"Module load failed: {ex.Message}");
-            if (ex.Message.Contains("未找到模组目标进程", StringComparison.Ordinal))
+            var hint = BuildStartFailureHint(ex);
+            var summary = string.IsNullOrWhiteSpace(hint) ? ex.Message : $"{ex.Message} {hint}";
+            WriteUiLog(LogLevel.Error, "模组载入失败。", LogCategories.Module, detail: ex.ToString());
+            return RelayStartOutcome.Failed(summary, ex.ToString());
+        }
+    }
+
+    /// <summary>
+    /// Adds a page-level remedy for the two failures that depend on the target
+    /// process state. The full exception stays in the detail pane; this only makes
+    /// the next action obvious without a modal dialog.
+    /// </summary>
+    private string BuildStartFailureHint(Exception exception)
+    {
+        var message = exception.Message;
+        if (message.Contains("未找到模组目标进程", StringComparison.Ordinal))
+        {
+            return $"请先启动 {AppConfiguration.NormalizeCoreProcessName(RuleEntry.CoreProcessName)}，再重新载入模组。";
+        }
+
+        if (message.Contains("WH_GETMESSAGE", StringComparison.Ordinal))
+        {
+            return $"请将 {AppConfiguration.NormalizeCoreProcessName(RuleEntry.CoreProcessName)} 切到前台并保持消息循环活跃后重试。";
+        }
+
+        if (message.Contains("WinDivert", StringComparison.OrdinalIgnoreCase))
+        {
+            return "请打开诊断页查看原生资产、哈希、服务状态和 Win32 错误码。";
+        }
+
+        return "请查看日志页中的完整异常与模块记录。";
+    }
+
+    private async Task StopRelayFromUiAsync()
+    {
+        TaskCompletionSource<bool> signal;
+        lock (_stopSignalSync)
+        {
+            signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _relayStoppedSignal = signal;
+        }
+
+        try
+        {
+            var accepted = await Task.Run(_moduleController.StopRelay).ConfigureAwait(true);
+            if (!accepted)
             {
-                MessageBox.Show(
-                    this,
-                    $"{ex.Message}\n\n请先启动目标程序，然后再载入模组。",
-                    "ProxiFyre",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-            }
-            else if (ex.Message.Contains("WH_GETMESSAGE", StringComparison.Ordinal))
-            {
-                MessageBox.Show(
-                    this,
-                    $"注入模组失败（未找到有效的消息循环或句柄）。\n\n请尝试将目标进程（{AppConfiguration.NormalizeCoreProcessName(RuleEntry.CoreProcessName)}）调至前台显示并处于活动状态，然后再尝试载入模组。",
-                    "ProxiFyre 注入失败",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
-            }
-            else
-            {
-                MessageBox.Show(
-                    this,
-                    $"载入模组时发生错误：\n{ex.Message}",
-                    "ProxiFyre 错误",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
+                throw new InvalidOperationException(
+                    "STOP 命令没有被模组确认，无法证明 relay 已经停止。请查看日志中的 module 记录，" +
+                    "确认目标进程仍在运行后再重试；UI 不会把未确认的停止显示为已停止。");
             }
 
-            SetRunning(false);
+            var completed = await WaitForRelayStoppedAsync(signal).ConfigureAwait(true);
+            if (!completed)
+            {
+                throw new TimeoutException(
+                    "模组已接受 STOP，但在 10 秒内没有报告 stopped 事件。relay 可能仍在目标进程中运行；" +
+                    "请查看日志并确认目标进程状态，必要时退出目标进程。");
+            }
+
+            AppendLog("模组已确认 relay 停止。");
         }
         finally
         {
-            Header.StartStopEnabled = true;
+            lock (_stopSignalSync)
+            {
+                if (ReferenceEquals(_relayStoppedSignal, signal))
+                {
+                    _relayStoppedSignal = null;
+                }
+            }
         }
+    }
+
+    private static async Task<bool> WaitForRelayStoppedAsync(TaskCompletionSource<bool> signal)
+    {
+        var timeout = Task.Delay(TimeSpan.FromSeconds(10));
+        var finished = await Task.WhenAny(signal.Task, timeout).ConfigureAwait(true);
+        return ReferenceEquals(finished, signal.Task) && signal.Task.Result;
     }
 
     private void AddApp(string value)
@@ -1287,9 +1370,11 @@ public partial class MainWindow : Window
     private void SetRunning(bool running)
     {
         Header.SetRunning(running);
+        Tabs.RelayControl.AddNote(
+            running ? "模组状态：运行中。" : "模组状态：未运行。");
         if (!running)
         {
-            UpdateTrafficStatus(TrafficSnapshot.Empty);
+            Tabs.ConnectionTelemetry.Clear();
         }
 
         UpdateCoreProcessInfo();
@@ -1303,21 +1388,67 @@ public partial class MainWindow : Window
 
     private void ApplyModuleEvent(ModuleEvent moduleEvent)
     {
+        var eventName = moduleEvent.EventName ?? string.Empty;
+        var isWarning = string.Equals(eventName, "warning", StringComparison.OrdinalIgnoreCase);
+        var isError = string.Equals(eventName, "error", StringComparison.OrdinalIgnoreCase);
+        var isLost = string.Equals(eventName, "lost", StringComparison.OrdinalIgnoreCase);
+
         if (!string.IsNullOrWhiteSpace(moduleEvent.Text))
         {
-            if (string.Equals(moduleEvent.EventName, "warning", StringComparison.OrdinalIgnoreCase))
+            var level = isError || isLost ? LogLevel.Error : isWarning ? LogLevel.Warn : LogLevel.Info;
+            WriteUiLog(level, moduleEvent.Text, LogCategories.Module, source: eventName);
+        }
+
+        if (isLost)
+        {
+            CompleteRelayStoppedSignal(confirmed: false);
+            Tabs.RelayControl.NotifyModuleFault(
+                string.IsNullOrWhiteSpace(moduleEvent.Text)
+                    ? "与 relay 模组的连接已丢失。"
+                    : moduleEvent.Text,
+                BuildModuleEventDetail(moduleEvent));
+            SetRunning(false);
+            return;
+        }
+
+        if (isError)
+        {
+            CompleteRelayStoppedSignal(confirmed: false);
+            Tabs.RelayControl.NotifyModuleFault(
+                string.IsNullOrWhiteSpace(moduleEvent.Text) ? "模组报告错误。" : moduleEvent.Text,
+                BuildModuleEventDetail(moduleEvent));
+            if (moduleEvent.Running == false)
             {
-                AppendWarning($"module {moduleEvent.EventName}: {moduleEvent.Text}");
+                SetRunning(false);
+            }
+
+            return;
+        }
+
+        if (moduleEvent.Running == true)
+        {
+            Tabs.RelayControl.NotifyModuleRunning(moduleEvent.ProcessId);
+            SetRunning(true);
+        }
+        else if (moduleEvent.Running == false)
+        {
+            if (string.Equals(eventName, "stopped", StringComparison.OrdinalIgnoreCase))
+            {
+                Tabs.RelayControl.NotifyModuleStopped(moduleEvent.Text);
+                CompleteRelayStoppedSignal(confirmed: true);
+                SetRunning(false);
             }
             else
             {
-                AppendLog($"module {moduleEvent.EventName}: {moduleEvent.Text}");
+                // "loaded" and periodic status snapshots also report Running=false
+                // when the module was attached before RUN. They are observations,
+                // not terminal events: treating them as stopped would cancel a
+                // start that has not been issued yet, or overwrite a stop that is
+                // still waiting for its real confirmation.
+                Tabs.RelayControl.AddNote(
+                    $"模组快照 {eventName}: relay 未转发（非停止事件）。");
+                UpdateCoreProcessInfo();
             }
-        }
-
-        if (moduleEvent.Running is not null)
-        {
-            SetRunning(moduleEvent.Running.Value);
         }
         else
         {
@@ -1325,92 +1456,146 @@ public partial class MainWindow : Window
         }
     }
 
+    private static string BuildModuleEventDetail(ModuleEvent moduleEvent)
+    {
+        return $"event={moduleEvent.EventName}\nprocessId={moduleEvent.ProcessId?.ToString() ?? "unknown"}" +
+            (string.IsNullOrWhiteSpace(moduleEvent.Text) ? string.Empty : $"\ntext={moduleEvent.Text}");
+    }
+
+    private void CompleteRelayStoppedSignal(bool confirmed)
+    {
+        TaskCompletionSource<bool>? signal;
+        lock (_stopSignalSync)
+        {
+            signal = _relayStoppedSignal;
+        }
+
+        signal?.TrySetResult(confirmed);
+    }
+
     private void AppendLog(string message)
     {
-        AppendLog("INFO", message);
+        WriteUiLog(LogLevel.Info, message, LogCategories.Ui);
     }
 
     private void AppendWarning(string message)
     {
-        AppendLog("WARN", message);
+        WriteUiLog(LogLevel.Warn, message, LogCategories.Ui);
     }
 
-    private void AppendLog(string level, string message)
+    /// <summary>
+    /// Single structured write path. The record goes to the asynchronous file
+    /// logger when it exists; the UI projection is fed from the logger's drain
+    /// thread so the two views cannot disagree. When the file sink could not be
+    /// opened the UI still receives the line, and the failure is stated once.
+    /// </summary>
+    private void WriteUiLog(
+        LogLevel level,
+        string message,
+        string category = LogCategories.Ui,
+        string source = "ui",
+        string? detail = null)
     {
-        var levelPrefix = string.Equals(level, "WARN", StringComparison.Ordinal)
-            ? "[WARN] "
-            : string.Empty;
-        var uiLine = $"{DateTime.Now:HH:mm:ss}  {levelPrefix}{message}";
-        WriteUiLogLine(level, message);
-
-        Dispatcher.InvokeAsync(() =>
+        if (string.IsNullOrWhiteSpace(message))
         {
-            _logs.Add(uiLine);
-            while (_logs.Count > MaxUiLogEntries)
-            {
-                _logs.RemoveAt(0);
-            }
+            return;
+        }
 
-            Tabs.ScrollLogToEnd();
-        });
+        var record = new LogRecord(
+            DateTimeOffset.Now,
+            level,
+            string.IsNullOrWhiteSpace(category) ? LogCategories.Ui : category,
+            source,
+            message,
+            detail);
+
+        if (_logger is null)
+        {
+            PublishUiRecord(record);
+            return;
+        }
+
+        _logger.Log(in record);
     }
 
-    private static StreamWriter CreateUiLogWriter(string logPath)
+    private void OnRecordWritten(LogRecord record)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(logPath) ?? AppContext.BaseDirectory);
-        var writer = new StreamWriter(new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
-        {
-            AutoFlush = true
-        };
-        writer.WriteLine($"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz} [INFO] UI log session started.");
-        writer.WriteLine($"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz} [INFO] Process: {Process.GetCurrentProcess().ProcessName} pid={Environment.ProcessId}");
-        writer.WriteLine($"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz} [INFO] Base directory: {AppContext.BaseDirectory}");
-        writer.WriteLine($"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz} [INFO] Log file: {logPath}");
-        return writer;
+        PublishUiRecord(record);
+        ReportSinkHealth();
     }
 
-    private void WriteUiLogLine(string level, string message)
+    /// <summary>
+    /// Publishes one record into the log page projection. Never writes back to
+    /// the logger: a failing sink must not produce an endless error loop.
+    /// Records that arrive before the log page attached its projection are kept
+    /// in the compatibility collection, which the projection replays on attach,
+    /// so startup failures are not lost.
+    /// </summary>
+    private void PublishUiRecord(LogRecord record)
     {
-        lock (_uiLogSync)
+        if (!Dispatcher.CheckAccess())
         {
-            try
-            {
-                _uiLogWriter.WriteLine(
-                    $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz} [{level}] {message}");
-            }
-            catch
-            {
-            }
+            Dispatcher.InvokeAsync(() => PublishUiRecord(record));
+            return;
+        }
+
+        if (Tabs.LogViewModel is { } viewModel)
+        {
+            viewModel.Append(
+                record.Level,
+                record.Message,
+                record.Category,
+                record.Source,
+                record.Detail);
+            return;
+        }
+
+        _logs.Add(record.ToDisplayString());
+        while (_logs.Count > LogPageCapacity)
+        {
+            _logs.RemoveAt(0);
         }
     }
 
-    private void UpdateTrafficStatus(TrafficSnapshot snapshot)
+    /// <summary>
+    /// Surfaces a file-sink failure or queue drop once per distinct condition.
+    /// The warning goes to the UI only, because writing it to the logger would
+    /// repeat the same broken operation that produced it.
+    /// </summary>
+    private void ReportSinkHealth()
     {
-        var tooltip =
-            $"TCP  ↑ {FormatBytes(snapshot.TcpUploadBytesPerSecond)}/s · {FormatBytes(snapshot.TcpUploadBytes)}\n" +
-            $"TCP  ↓ {FormatBytes(snapshot.TcpDownloadBytesPerSecond)}/s · {FormatBytes(snapshot.TcpDownloadBytes)}\n" +
-            $"UDP  ↑ {FormatBytes(snapshot.UdpUploadBytesPerSecond)}/s · {FormatBytes(snapshot.UdpUploadBytes)}\n" +
-            $"UDP  ↓ {FormatBytes(snapshot.UdpDownloadBytesPerSecond)}/s · {FormatBytes(snapshot.UdpDownloadBytes)}";
-        Tabs.SetTrafficStatus(
-            $"↑ {FormatBytes(snapshot.UploadBytesPerSecond)}/s · {FormatBytes(snapshot.UploadBytes)}",
-            $"↓ {FormatBytes(snapshot.DownloadBytesPerSecond)}/s · {FormatBytes(snapshot.DownloadBytes)}",
-            tooltip);
-    }
-
-    private static string FormatBytes(long bytes)
-    {
-        string[] units = ["B", "KB", "MB", "GB", "TB"];
-        var value = (double)Math.Max(0, bytes);
-        var unit = 0;
-        while (value >= 1024 && unit < units.Length - 1)
+        if (_logger is null)
         {
-            value /= 1024;
-            unit++;
+            return;
         }
 
-        return unit == 0
-            ? $"{value:0} {units[unit]}"
-            : $"{value:0.0} {units[unit]}";
+        var sinkError = _logger.SinkError;
+        if (!string.IsNullOrWhiteSpace(sinkError)
+            && !string.Equals(sinkError, _lastSinkError, StringComparison.Ordinal))
+        {
+            _lastSinkError = sinkError;
+            PublishUiRecord(new LogRecord(
+                DateTimeOffset.Now,
+                LogLevel.Warn,
+                LogCategories.Logging,
+                "log-sink",
+                $"日志文件写入失败，后续记录可能丢失：{sinkError}",
+                null));
+        }
+
+        var dropped = _logger.DroppedRecords;
+        if (dropped > _lastDroppedRecords)
+        {
+            var delta = dropped - _lastDroppedRecords;
+            _lastDroppedRecords = dropped;
+            PublishUiRecord(new LogRecord(
+                DateTimeOffset.Now,
+                LogLevel.Warn,
+                LogCategories.Logging,
+                "log-queue",
+                $"日志队列溢出，丢失 {delta} 条记录（总计 {dropped}）。磁盘写入过慢或被阻塞。",
+                null));
+        }
     }
 
     protected override void OnStateChanged(EventArgs e)
@@ -1424,6 +1609,31 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        ReleaseUiResources();
+        base.OnClosed(e);
+    }
+
+    /// <summary>
+    /// Releases every resource the constructor acquired, without requiring the
+    /// window to have been shown or closed by the user. The startup self test
+    /// constructs the real window — that is the only way to prove MainWindow.xaml
+    /// parses against the real theme — and must hand the tray icon, telemetry
+    /// pipe, module controller and log sink back to the process afterwards.
+    /// Guarded so a later OnClosed stays a no-op instead of disposing twice.
+    /// </summary>
+    internal void ReleaseWithoutShowing()
+    {
+        ReleaseUiResources();
+    }
+
+    private void ReleaseUiResources()
+    {
+        if (_uiResourcesReleased)
+        {
+            return;
+        }
+
+        _uiResourcesReleased = true;
         _uuMonitorTimer.Stop();
         _uuMonitorTimer.Tick -= UuMonitorTimer_Tick;
         RestoreUuPatchOnClose();
@@ -1431,19 +1641,27 @@ public partial class MainWindow : Window
         _trayIcon.Dispose();
         _moduleController.Dispose();
         _telemetryServer.Dispose();
-        lock (_uiLogSync)
+        if (_logger is not null)
         {
+            _logger.RecordWritten -= OnRecordWritten;
+            _logger.Info("UI log session ended.", LogCategories.Logging);
             try
             {
-                _uiLogWriter.WriteLine($"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz} [INFO] UI log session ended.");
-                _uiLogWriter.Dispose();
+                _logger.Dispose();
             }
-            catch
+            catch (Exception ex)
             {
+                // Shutdown must finish. The failure is still made visible in the
+                // pane instead of disappearing in an empty catch block.
+                PublishUiRecord(new LogRecord(
+                    DateTimeOffset.Now,
+                    LogLevel.Error,
+                    LogCategories.Logging,
+                    "log-sink",
+                    $"日志文件关闭失败，最后一批记录可能未写入：{ex.GetType().Name}: {ex.Message}",
+                    ex.ToString()));
             }
         }
-
-        base.OnClosed(e);
     }
 
     private void Tabs_ToggleEnabledRequested(object? sender, ItemRequestedEventArgs e)
@@ -1466,7 +1684,7 @@ public partial class MainWindow : Window
 
         if (!_uuPatchOperationGate.Wait(TimeSpan.FromSeconds(1)))
         {
-            WriteUiLogLine("WARN", "UU runtime patch operation was still busy during UI shutdown.");
+            AppendWarning("UI 关闭时 UU 运行时补丁操作仍在执行，已跳过本次还原。");
             return;
         }
 
@@ -1475,22 +1693,19 @@ public partial class MainWindow : Window
             var restoreTask = Task.Run(() => _uuRuntimePatcher.Value.Restore());
             if (!restoreTask.Wait(TimeSpan.FromSeconds(3)))
             {
-                WriteUiLogLine("WARN", "UU runtime patch restore did not finish before UI shutdown.");
+                AppendWarning("UI 关闭时 UU 运行时补丁还原未能在 3 秒内完成。");
                 return;
             }
 
             if (!restoreTask.Result.Success)
             {
-                WriteUiLogLine(
-                    "WARN",
-                    $"UU runtime patch restore on shutdown failed: {restoreTask.Result.Message}");
+                AppendWarning($"UI 关闭时 UU 运行时补丁还原失败：{restoreTask.Result.Message}");
             }
         }
         catch (Exception ex)
         {
-            WriteUiLogLine(
-                "WARN",
-                $"UU runtime patch restore on shutdown failed: {ex.Message}");
+            AppendWarning(
+                $"UI 关闭时 UU 运行时补丁还原失败：{ex.GetType().Name}: {ex.Message}");
         }
         finally
         {
@@ -1517,7 +1732,7 @@ public partial class MainWindow : Window
 
     private static System.Drawing.Icon LoadTrayIcon()
     {
-        var resource = System.Windows.Application.GetResourceStream(new Uri("pack://application:,,,/Assets/AppIcon.ico", UriKind.Absolute));
+        var resource = System.Windows.Application.GetResourceStream(new Uri("pack://application:,,,/ProxiFyre;component/Assets/AppIcon.ico", UriKind.Absolute));
         if (resource?.Stream is not null)
         {
             using var stream = resource.Stream;

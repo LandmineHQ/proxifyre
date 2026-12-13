@@ -6,7 +6,9 @@ internal sealed class RelayService : IDisposable, IAsyncDisposable
 {
     private readonly Action<string> _log;
     private readonly Action<string> _warningLog;
-    private readonly Action<TrafficSnapshot>? _trafficSink;
+    private readonly Action<string>? _errorLog;
+    private readonly Action<TrafficSnapshot>? _consoleSink;
+    private readonly TrafficTelemetryClient? _telemetryClient;
     private readonly DetailedLoggingState _detailedLogging;
     private readonly TimeProvider _timeProvider;
     private readonly ProcessLookup _processLookup;
@@ -19,17 +21,41 @@ internal sealed class RelayService : IDisposable, IAsyncDisposable
     private Task? _routerTask;
     private Task? _trafficStatsTask;
     private Task? _configurationWatchTask;
+    private ConnectionRegistry? _connections;
+    private Exception? _fault;
+    private TrafficRateSampler? _rateSampler;
+    private int _consoleSinkFailed;
+
+
+    /// <summary>
+    /// First fatal data-plane failure, or null when the relay stopped because
+    /// the caller asked it to. The CLI and the injected module both use this to
+    /// distinguish a requested stop from a fault.
+    /// </summary>
+    public Exception? Fault => Volatile.Read(ref _fault);
+
+    /// <summary>
+    /// Connection table owned by the current relay session, or null while the
+    /// relay is stopped. The telemetry client resolves it lazily so a client
+    /// created before <see cref="Start"/> still publishes the first snapshot of
+    /// the session that eventually starts.
+    /// </summary>
+    public ConnectionRegistry? Connections => Volatile.Read(ref _connections);
 
     public RelayService(
         Action<string> log,
         bool detailedLogging = false,
-        Action<TrafficSnapshot>? trafficSink = null,
+        Action<TrafficSnapshot>? consoleSink = null,
         TimeProvider? timeProvider = null,
-        Action<string>? warningLog = null)
+        Action<string>? warningLog = null,
+        Action<string>? errorLog = null,
+        TrafficTelemetryClient? telemetryClient = null)
     {
         _log = log;
         _warningLog = warningLog ?? log;
-        _trafficSink = trafficSink;
+        _errorLog = errorLog ?? warningLog ?? log;
+        _consoleSink = consoleSink;
+        _telemetryClient = telemetryClient;
         _detailedLogging = new DetailedLoggingState(detailedLogging);
         _timeProvider = timeProvider ?? TimeProvider.System;
         _processLookup = new ProcessLookup(log, _timeProvider, warningLog: _warningLog);
@@ -103,7 +129,14 @@ internal sealed class RelayService : IDisposable, IAsyncDisposable
         _log($"Detailed packet logging: {(_detailedLogging.Enabled ? "enabled" : "disabled")}");
 
         _cts = CancellationTokenSource.CreateLinkedTokenSource(externalCancellationToken);
+        var cts = _cts;
+        _fault = null;
+        NetworkInterfaceIndexResolver.SetDiagnosticSink(_warningLog);
+        Volatile.Write(ref _connections, new ConnectionRegistry(timeProvider: _timeProvider));
         _configuration = new DynamicAppConfiguration(configuration);
+        _trafficCounter.Reset();
+        var rateSampler = new TrafficRateSampler(_trafficCounter, _timeProvider);
+        _rateSampler = rateSampler;
         _router = new WinDivertPacketRouter(
             configuration: _configuration,
             processLookup: _processLookup,
@@ -113,36 +146,39 @@ internal sealed class RelayService : IDisposable, IAsyncDisposable
             timeProvider: _timeProvider,
             detailedLogging: _detailedLogging.Enabled,
             detailedLoggingState: _detailedLogging,
-            warningLog: _warningLog);
+            warningLog: _warningLog,
+            connectionRegistry: Volatile.Read(ref _connections));
         _router.Start(
             nativeDirectory,
-            _cts.Token,
+            cts.Token,
             networkHandle != 0 ? new WinDivertHandle(networkHandle) : null,
             flowHandle != 0 ? new WinDivertHandle(flowHandle) : null);
         _routerTask = _router.Completion;
 
         _trafficStatsTask = Task.Run(
-            () => ReportTrafficStatsAsync(_cts.Token),
+            () => ReportTrafficStatsAsync(rateSampler, cts.Token),
             CancellationToken.None);
         if (!string.IsNullOrWhiteSpace(configurationPath))
         {
             _configurationWatchTask = Task.Run(
-                () => WatchConfigurationAsync(Path.GetFullPath(configurationPath), _cts.Token),
+                () => WatchConfigurationAsync(Path.GetFullPath(configurationPath), cts.Token),
                 CancellationToken.None);
         }
 
-        _ = WatchRouterTaskAsync(_routerTask, _cts);
+        _ = WatchRouterTaskAsync(_routerTask, cts);
     }
 
     private async Task WatchRouterTaskAsync(Task routerTask, CancellationTokenSource cts)
     {
         var unexpectedStop = false;
+        Exception? failure = null;
         try
         {
             await routerTask.ConfigureAwait(false);
             if (!cts.IsCancellationRequested)
             {
-                _log("WinDivert packet router stopped unexpectedly.");
+                failure = new InvalidOperationException(
+                    "The WinDivert packet router ended without a cancellation request.");
                 unexpectedStop = true;
             }
         }
@@ -151,23 +187,48 @@ internal sealed class RelayService : IDisposable, IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _log($"WinDivert relay failed: {ex}");
+            failure = ex;
             unexpectedStop = true;
         }
-        finally
+
+        if (failure is not null)
         {
-            if (unexpectedStop)
+            RecordFault(failure, "WinDivert packet router");
+        }
+
+        if (unexpectedStop)
+        {
+            try
             {
-                try
-                {
-                    await StopAsync().ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    _warningLog(
-                        $"WinDivert relay cleanup after data-plane failure failed: {ex.Message}");
-                }
+                await StopAsync().ConfigureAwait(false);
             }
+            catch (Exception ex)
+            {
+                _warningLog(
+                    $"WinDivert relay cleanup after data-plane failure failed: " +
+                    $"{ex.GetType().Name}: {ex.Message}");
+            }
+        }
+    }
+
+    private void RecordFault(Exception exception, string stage)
+    {
+        if (Interlocked.CompareExchange(ref _fault, exception, null) is not null)
+        {
+            return;
+        }
+
+        var message =
+            $"{stage} failed unexpectedly: {exception.GetType().Name}: {exception.Message}";
+        if (_errorLog is not null)
+        {
+            _errorLog(message);
+            _errorLog(exception.ToString());
+        }
+        else
+        {
+            _log(message);
+            _log(exception.ToString());
         }
     }
 
@@ -228,20 +289,96 @@ internal sealed class RelayService : IDisposable, IAsyncDisposable
             + configuration.Detailed;
     }
 
-    private async Task ReportTrafficStatsAsync(CancellationToken cancellationToken)
+    private async Task ReportTrafficStatsAsync(
+        TrafficRateSampler rateSampler,
+        CancellationToken cancellationToken)
     {
-        var previous = TrafficSnapshot.Empty;
-        var previousTime = _timeProvider.GetUtcNow();
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1), _timeProvider);
 
         while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
         {
-            var now = _timeProvider.GetUtcNow();
-            var elapsed = Math.Max(0.001, (now - previousTime).TotalSeconds);
-            var snapshot = _trafficCounter.Snapshot(previous, elapsed);
-            previous = snapshot;
-            previousTime = now;
-            _trafficSink?.Invoke(snapshot);
+            var snapshot = rateSampler.Sample();
+            PublishConnectionChanges();
+            PublishSummary(snapshot);
+        }
+    }
+
+    /// <summary>
+    /// Publishes one aggregate sample through the single telemetry entry point.
+    /// The CLI may observe the same object on stdout, but a console callback is
+    /// never a second IPC or log-file path.</summary>
+    private void PublishSummary(TrafficSnapshot snapshot)
+    {
+        if (_telemetryClient is not null)
+        {
+            _telemetryClient.PublishSummary(snapshot);
+        }
+
+        if (_consoleSink is null)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _consoleSinkFailed, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _consoleSink(snapshot);
+            Volatile.Write(ref _consoleSinkFailed, 0);
+        }
+        catch (Exception ex)
+        {
+            // A console writer is host code. A broken stdout must not terminate
+            // the relay or turn every sample into a log record, so a failing
+            // console sink is reported once and then skipped.
+            _warningLog(
+                $"Console traffic sink failed; further samples will not be printed: " +
+                $"{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Ages the connection table and hands the accumulated delta to the
+    /// telemetry client. Telemetry is optional: a failing sink must never stop
+    /// the relay or block packet processing, so every failure is reported once
+    /// per tick through the warning channel instead of escaping.
+    /// </summary>
+    private void PublishConnectionChanges()
+    {
+        var connections = Volatile.Read(ref _connections);
+        if (connections is null)
+        {
+            return;
+        }
+
+        try
+        {
+            connections.CleanupExpired();
+        }
+        catch (Exception ex)
+        {
+            _warningLog(
+                $"Connection table expiry pass failed; the next snapshot will rebuild state: " +
+                $"{ex.GetType().Name}: {ex.Message}");
+        }
+
+        if (_telemetryClient is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _telemetryClient.PublishChanges(connections);
+        }
+        catch (Exception ex)
+        {
+            _warningLog(
+                $"Connection telemetry publish failed; relay continues without live connection data: " +
+                $"{ex.GetType().Name}: {ex.Message}");
         }
     }
 
@@ -280,6 +417,7 @@ internal sealed class RelayService : IDisposable, IAsyncDisposable
             await _router.DisposeAsync().ConfigureAwait(false);
         }
 
+        RetireConnectionTable();
         _cts?.Dispose();
         _routerTask = null;
         _trafficStatsTask = null;
@@ -287,7 +425,67 @@ internal sealed class RelayService : IDisposable, IAsyncDisposable
         _router = null;
         _configuration = null;
         _cts = null;
+        _rateSampler = null;
         _log("Stopped.");
+    }
+
+    /// <summary>
+    /// Publishes the final state of the session, then drops the table. The
+    /// client keeps its own last snapshot, so the UI shows terminal rows rather
+    /// than silently keeping live-looking connections after a stop.
+    /// </summary>
+    private void RetireConnectionTable()
+    {
+        var connections = Volatile.Read(ref _connections);
+        if (connections is null)
+        {
+            return;
+        }
+
+        // Close every still-live row with an explicit reason before the table
+        // disappears, so the final snapshot the UI receives describes a stop
+        // rather than leaving rows that look as if the relay is still running.
+        try
+        {
+            var live = connections.Snapshot();
+            var closed = 0;
+            foreach (var connection in live)
+            {
+                if (connection.IsLive && connections.Close(connection.Id, "relayStopped"))
+                {
+                    closed++;
+                }
+            }
+
+            if (closed > 0)
+            {
+                _log($"Closed {closed} connection record(s) because the relay stopped.");
+            }
+        }
+        catch (Exception ex)
+        {
+            _warningLog(
+                $"Closing connection records for relay shutdown failed: {ex.GetType().Name}: {ex.Message}");
+        }
+
+        // Publish while the client's registry provider still resolves this
+        // table; clearing the field first would turn the final snapshot into an
+        // empty epoch-less frame and erase the terminal rows.
+        if (_telemetryClient is not null)
+        {
+            try
+            {
+                _telemetryClient.PublishFullSnapshot();
+            }
+            catch (Exception ex)
+            {
+                _warningLog(
+                    $"Final connection snapshot publish failed: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        Interlocked.CompareExchange(ref _connections, null, connections);
+        connections.Dispose();
     }
 
     private async Task<bool> WaitForTaskAsync(Task? task, string name)
@@ -304,11 +502,18 @@ internal sealed class RelayService : IDisposable, IAsyncDisposable
         }
         catch (TimeoutException)
         {
-            _warningLog($"WinDivert relay shutdown timed out waiting for the {name}.");
+            _warningLog(
+                $"WinDivert relay shutdown timed out waiting for the {name} task after 3s; " +
+                $"the handle was retained to avoid closing storage still in use.");
             return false;
         }
-        catch
+        catch (OperationCanceledException)
         {
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RecordFault(ex, name);
             return true;
         }
     }

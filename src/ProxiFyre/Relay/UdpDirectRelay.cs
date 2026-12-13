@@ -6,7 +6,7 @@ using System.Net.Sockets;
 
 namespace ProxiFyre;
 
-internal sealed class UdpDirectRelay : IDisposable
+internal sealed partial class UdpDirectRelay : IDisposable
 {
     private static readonly TimeSpan TargetTtl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromSeconds(30);
@@ -20,6 +20,7 @@ internal sealed class UdpDirectRelay : IDisposable
     private readonly ConcurrentDictionary<UdpRelaySessionKey, UdpRelaySocket> _sockets = new();
     private readonly ConcurrentDictionary<UdpRelayKey, long> _targetGenerations = new();
     private readonly ConcurrentDictionary<UdpRelayKey, byte> _relayOutboundFlows = new();
+    private readonly ConcurrentDictionary<RelayOwnedUdpEndpoint, int> _relayOutboundLocalEndpoints = new();
     private readonly ConcurrentDictionary<UdpRelayKey, DateTimeOffset> _bypassedFlows = new();
     private readonly object _socketCreationSync = new();
     private readonly Action<string> _log;
@@ -28,12 +29,12 @@ internal sealed class UdpDirectRelay : IDisposable
     private readonly TrafficCounter _trafficCounter;
     private readonly PacketWakeSignal? _packetWakeSignal;
     private readonly TimeProvider _timeProvider;
+    private readonly ConnectionRegistry? _connectionRegistry;
     private Func<DirectRelayTarget, IPEndPoint, ReadOnlyMemory<byte>, bool>? _responseInjector;
     private Func<DirectRelayTarget, bool>? _responseValidator;
     private Action<DirectRelayTarget, IPEndPoint, ReadOnlyMemory<byte>, SocketError>? _errorInjector;
     private Action<RelayOutboundFlow>? _outboundBypassRegister;
     private Action<RelayOutboundFlow>? _outboundBypassUnregister;
-    private Action<RelayOutboundFlow>? _targetRedirectUnregister;
     private CancellationToken _cancellationToken;
     private bool _disposed;
     private long _nextGeneration;
@@ -45,7 +46,8 @@ internal sealed class UdpDirectRelay : IDisposable
         PacketWakeSignal? packetWakeSignal = null,
         TimeProvider? timeProvider = null,
         DetailedLoggingState? detailedLoggingState = null,
-        Action<string>? warningLog = null)
+        Action<string>? warningLog = null,
+        ConnectionRegistry? connectionRegistry = null)
     {
         _log = log ?? Console.WriteLine;
         _warningLog = warningLog ?? _log;
@@ -53,6 +55,7 @@ internal sealed class UdpDirectRelay : IDisposable
         _trafficCounter = trafficCounter ?? new TrafficCounter();
         _packetWakeSignal = packetWakeSignal;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _connectionRegistry = connectionRegistry;
     }
 
     public void SetResponseInjector(
@@ -80,11 +83,6 @@ internal sealed class UdpDirectRelay : IDisposable
         _outboundBypassUnregister = unregister;
     }
 
-    public void SetTargetRedirectUnregister(Action<RelayOutboundFlow> unregister)
-    {
-        _targetRedirectUnregister = unregister;
-    }
-
     public void Start(CancellationToken cancellationToken)
     {
         _cancellationToken = cancellationToken;
@@ -109,14 +107,62 @@ internal sealed class UdpDirectRelay : IDisposable
                 var generation = Interlocked.Increment(ref _nextGeneration);
                 _targetGenerations[key] = generation;
                 _targets[key] = target;
+                RegisterLeaseTelemetry(key, target, generation);
                 return generation;
             }
 
             _targets[key] = current with { CreatedAt = _timeProvider.GetUtcNow() };
+            RefreshLeaseTelemetry(key, target);
             return _targetGenerations.TryGetValue(key, out var existingGeneration)
                 ? existingGeneration
                 : 0;
         }
+    }
+
+    /// <summary>
+    /// Creates or refreshes the UDP lease record. UDP relay sockets are shared
+    /// per client endpoint, so byte counters are reported as shared aggregate
+    /// and a changed generation becomes a new record.
+    /// </summary>
+    private void RegisterLeaseTelemetry(UdpRelayKey key, DirectRelayTarget target, long generation)
+    {
+        _connectionRegistry?.RegisterUdpLease(
+            CreateConnectionFlowKey(key),
+            generation,
+            processName: target.ProcessName,
+            processPath: target.ProcessPath,
+            processId: target.ProcessId,
+            processStartTimeUtcTicks: target.ProcessStartTimeUtcTicks,
+            matchedPattern: target.MatchedPattern,
+            lastRemotePeer: target.RemoteEndpoint,
+            createdAt: target.CreatedAt);
+    }
+
+    private void RefreshLeaseTelemetry(UdpRelayKey key, DirectRelayTarget target)
+    {
+        if (_connectionRegistry is null
+            || !_targetGenerations.TryGetValue(key, out var generation))
+        {
+            return;
+        }
+
+        RegisterLeaseTelemetry(key, target, generation);
+    }
+
+    private void CloseLeaseTelemetry(UdpRelayKey key, string reason)
+    {
+        _connectionRegistry?.CloseByKey(CreateConnectionFlowKey(key), reason);
+    }
+
+    internal static ConnectionFlowKey CreateConnectionFlowKey(UdpRelayKey key)
+    {
+        return ConnectionFlowKey.ForUdp(
+            key.ClientAddress,
+            key.ClientPort,
+            key.RemoteAddress,
+            key.RemotePort,
+            key.InterfaceIndex,
+            key.SubInterfaceIndex);
     }
 
     public bool Refresh(UdpRelayKey key)
@@ -148,16 +194,35 @@ internal sealed class UdpDirectRelay : IDisposable
             ? IPAddress.Any
             : IPAddress.IPv6Any;
         return _relayOutboundFlows.ContainsKey(new UdpRelayKey(
-            key.AdapterHandle,
-            key.Dot1q,
+            key.InterfaceIndex,
+            key.SubInterfaceIndex,
             wildcardAddress,
             key.ClientPort,
             key.RemoteAddress,
             key.RemotePort,
-            key.SubInterfaceIndex,
-            key.CompartmentId,
-            key.WireAddressFamily,
             key.ProcessId));
+    }
+
+    /// <summary>
+    /// Reports whether <paramref name="localAddress"/>:<paramref name="localPort"/> is a
+    /// relay-owned UDP socket. Such a datagram must pass through without attribution:
+    /// the relay's own traffic can never match a target rule, and treating it as
+    /// unattributable would log a warning on every packet.
+    /// </summary>
+    public bool IsRelayOutboundLocalEndpoint(IPAddress localAddress, ushort localPort)
+    {
+        localAddress = NetworkAddress.Normalize(localAddress);
+        if (_relayOutboundLocalEndpoints.ContainsKey(
+                new RelayOwnedUdpEndpoint(localAddress, localPort)))
+        {
+            return true;
+        }
+
+        var wildcard = localAddress.AddressFamily == AddressFamily.InterNetwork
+            ? IPAddress.Any
+            : IPAddress.IPv6Any;
+        return _relayOutboundLocalEndpoints.ContainsKey(
+            new RelayOwnedUdpEndpoint(wildcard, localPort));
     }
 
     public void MarkBypassedFlow(UdpRelayKey key)
@@ -190,7 +255,7 @@ internal sealed class UdpDirectRelay : IDisposable
         ushort remotePort,
         out string? failureReason)
     {
-        return TrySubmit(key, target, payload, remoteAddress, remotePort, out failureReason, out _);
+        return TrySubmit(key, target, payload, remoteAddress, remotePort, out failureReason, out _, out _);
     }
 
     public bool TrySubmit(
@@ -202,10 +267,28 @@ internal sealed class UdpDirectRelay : IDisposable
         out string? failureReason,
         out bool retryable)
     {
+        return TrySubmit(key, target, payload, remoteAddress, remotePort, out failureReason, out retryable, out _);
+    }
+
+    /// <summary>
+    /// Submits one datagram and reports whether a target record was created or
+    /// replaced, so the caller can log a new flow exactly once.
+    /// </summary>
+    public bool TrySubmit(
+        UdpRelayKey key,
+        DirectRelayTarget target,
+        ReadOnlyMemory<byte> payload,
+        IPAddress remoteAddress,
+        ushort remotePort,
+        out string? failureReason,
+        out bool retryable,
+        out bool createdTarget)
+    {
         // Reuse the socket and external port for every destination reached by
         // the same captured local UDP endpoint.
         failureReason = null;
         retryable = false;
+        createdTarget = false;
         var payloadCopy = payload.ToArray();
         var submittedTimestamp = Stopwatch.GetTimestamp();
         var targetRegistered = false;
@@ -220,8 +303,11 @@ internal sealed class UdpDirectRelay : IDisposable
                     return false;
                 }
 
+                var replaced = !_targets.TryGetValue(key, out var existingTarget)
+                    || !TargetMatches(existingTarget, target);
                 var generation = Register(key, target);
                 targetRegistered = true;
+                createdTarget = replaced;
 
                 var sessionKey = UdpRelaySessionKey.FromRelayKey(key);
                 var relaySocket = GetOrCreateSocketLocked(sessionKey, target);
@@ -257,6 +343,7 @@ internal sealed class UdpDirectRelay : IDisposable
         {
             failureReason = ex.Message;
             retryable = ex is UdpQueueFullException;
+            createdTarget = false;
             if (targetRegistered)
             {
                 if (!retryable)
@@ -291,7 +378,8 @@ internal sealed class UdpDirectRelay : IDisposable
             var process = new ProcessInfo(
                 pair.Value.ProcessId,
                 pair.Value.ProcessName,
-                pair.Value.ProcessPath);
+                pair.Value.ProcessPath,
+                pair.Value.ProcessStartTimeUtcTicks);
             if (!configuration.TryGetMatchingPattern(process, out _, out _))
             {
                 Remove(pair.Key);
@@ -301,36 +389,7 @@ internal sealed class UdpDirectRelay : IDisposable
         _bypassedFlows.Clear();
     }
 
-    public void RemoveTargetsWithMissingAdapters(IReadOnlySet<IntPtr> adapterHandles)
-    {
-        foreach (var key in _targets.Keys)
-        {
-            if (!adapterHandles.Contains(key.AdapterHandle))
-            {
-                Remove(key);
-            }
-        }
-
-        foreach (var key in _bypassedFlows.Keys)
-        {
-            if (!adapterHandles.Contains(key.AdapterHandle))
-            {
-                _bypassedFlows.TryRemove(key, out _);
-            }
-        }
-    }
-
     public void Remove(UdpRelayKey key)
-    {
-        RemoveCore(key, notifyDriver: true);
-    }
-
-    public void RemoveOwnedTarget(UdpRelayKey key)
-    {
-        RemoveCore(key, notifyDriver: false);
-    }
-
-    private void RemoveCore(UdpRelayKey key, bool notifyDriver)
     {
         UdpRelaySocket? emptySocket = null;
         var removed = false;
@@ -355,9 +414,9 @@ internal sealed class UdpDirectRelay : IDisposable
         }
 
         emptySocket?.Dispose();
-        if (removed && notifyDriver)
+        if (removed)
         {
-            _targetRedirectUnregister?.Invoke(ToRelayFlow(key));
+            CloseLeaseTelemetry(key, "removed");
         }
     }
 
@@ -400,8 +459,9 @@ internal sealed class UdpDirectRelay : IDisposable
         DirectRelayTarget target)
     {
         var remoteEndPoint = NetworkEndpointResolver.CreateRemoteEndPoint(target);
-        var socket = CreateUdpSocket(remoteEndPoint.AddressFamily, target.CompartmentId);
+        var socket = CreateUdpSocket(remoteEndPoint.AddressFamily);
         var bindEndPoint = NetworkEndpointResolver.CreateBindEndPoint(target);
+        RelayOwnedUdpEndpoint? registeredLocalEndpoint = null;
         try
         {
             ApplyOutboundInterface(socket, target, remoteEndPoint.AddressFamily);
@@ -409,6 +469,17 @@ internal sealed class UdpDirectRelay : IDisposable
                 bindEndPoint is not null && bindEndPoint.AddressFamily == remoteEndPoint.AddressFamily
                     ? bindEndPoint
                     : NetworkEndpointResolver.CreateAnyEndPoint(remoteEndPoint.AddressFamily));
+
+            // Register the bound endpoint before the first datagram is sent: the
+            // relay's own outbound traffic is captured by WinDivert too, and the
+            // router must be able to recognize it without waiting for a send.
+            if (socket.LocalEndPoint is IPEndPoint { Port: > 0 } localEndPoint)
+            {
+                registeredLocalEndpoint = new RelayOwnedUdpEndpoint(
+                    NetworkAddress.Normalize(localEndPoint.Address),
+                    (ushort)localEndPoint.Port);
+                RegisterOutboundLocalEndpoint(registeredLocalEndpoint.Value);
+            }
 
             UdpRelaySocket? relaySocket = null;
             try
@@ -435,7 +506,12 @@ internal sealed class UdpDirectRelay : IDisposable
                     _warningLog,
                     _log,
                     _timeProvider,
-                    MaxQueuedSendsPerSession);
+                    MaxQueuedSendsPerSession,
+                    _connectionRegistry,
+                    registeredLocalEndpoint is { } ownedEndpoint
+                        ? () => UnregisterOutboundLocalEndpoint(ownedEndpoint)
+                        : null);
+                registeredLocalEndpoint = null;
                 return relaySocket;
             }
             catch
@@ -447,7 +523,47 @@ internal sealed class UdpDirectRelay : IDisposable
         catch
         {
             socket.Dispose();
+            if (registeredLocalEndpoint is { } rollbackEndpoint)
+            {
+                UnregisterOutboundLocalEndpoint(rollbackEndpoint);
+            }
+
             throw;
+        }
+    }
+
+    private void RegisterOutboundLocalEndpoint(RelayOwnedUdpEndpoint endpoint)
+    {
+        _relayOutboundLocalEndpoints.AddOrUpdate(endpoint, 1, static (_, count) => count + 1);
+    }
+
+    /// <summary>
+    /// Releases one reference to a relay-owned local endpoint.
+    ///
+    /// A decrement to zero removes the entry in the same operation that reads it,
+    /// so a late release after <see cref="Dispose"/> cleared the map cannot leave
+    /// a zero-count record behind.
+    /// </summary>
+    private void UnregisterOutboundLocalEndpoint(RelayOwnedUdpEndpoint endpoint)
+    {
+        while (_relayOutboundLocalEndpoints.TryGetValue(endpoint, out var count))
+        {
+            if (count <= 1)
+            {
+                // A concurrent release that reached zero is already gone; a
+                // concurrent acquire that raised the count would make this removal
+                // fail, and the loop retries with the new value instead of
+                // leaking the reference.
+                if (_relayOutboundLocalEndpoints.TryRemove(
+                        new KeyValuePair<RelayOwnedUdpEndpoint, int>(endpoint, count)))
+                {
+                    return;
+                }
+            }
+            else if (_relayOutboundLocalEndpoints.TryUpdate(endpoint, count - 1, count))
+            {
+                return;
+            }
         }
     }
 
@@ -481,7 +597,7 @@ internal sealed class UdpDirectRelay : IDisposable
         socket.Dispose();
         foreach (var key in removedTargets)
         {
-            _targetRedirectUnregister?.Invoke(ToRelayFlow(key));
+            CloseLeaseTelemetry(key, "sessionClosed");
         }
     }
 
@@ -490,30 +606,27 @@ internal sealed class UdpDirectRelay : IDisposable
         DirectRelayTarget target,
         AddressFamily remoteFamily)
     {
-        if (target.AdapterHandle == IntPtr.Zero)
-        {
-            return;
-        }
-
         if (target.InterfaceIndex <= 0)
         {
+            if (!target.RequireInterfacePinning)
+            {
+                // Only loopback self tests reach this: they have no meaningful
+                // captured adapter, so there is nothing to pin.
+                return;
+            }
+
             throw new InvalidOperationException(
                 $"UDP relay cannot pin interface for {target.ClientEndpoint} -> {target.RemoteEndpoint}: the interface index is unavailable.");
         }
 
         try
         {
-            var optionValue = remoteFamily == AddressFamily.InterNetwork
-                ? IPAddress.HostToNetworkOrder(target.InterfaceIndex)
-                : target.InterfaceIndex;
-            socket.SetSocketOption(
-                remoteFamily == AddressFamily.InterNetwork
-                    ? SocketOptionLevel.IP
-                    : SocketOptionLevel.IPv6,
-                (SocketOptionName)31,
-                optionValue);
+            SocketInterfacePinning.PinOutboundInterface(socket, target.InterfaceIndex, remoteFamily);
         }
-        catch (Exception ex) when (ex is SocketException or PlatformNotSupportedException or ArgumentException)
+        catch (Exception ex) when (ex is SocketException
+            or PlatformNotSupportedException
+            or ArgumentException
+            or NotSupportedException)
         {
             throw new InvalidOperationException(
                 $"UDP relay could not pin interfaceIndex={target.InterfaceIndex} for {target.ClientEndpoint} -> {target.RemoteEndpoint}: {ex.Message}",
@@ -529,59 +642,19 @@ internal sealed class UdpDirectRelay : IDisposable
         }
     }
 
-    private Socket CreateUdpSocket(AddressFamily addressFamily, uint compartmentId)
+    private Socket CreateUdpSocket(AddressFamily addressFamily)
     {
-        Socket? socket = null;
-        var previousCompartment = 0u;
-        var compartmentChanged = false;
-        if (compartmentId != 0)
+        var socket = new Socket(addressFamily, SocketType.Dgram, ProtocolType.Udp);
+        if (addressFamily == AddressFamily.InterNetworkV6)
         {
-            try
-            {
-                previousCompartment = GetCurrentThreadCompartmentId();
-                if (previousCompartment != compartmentId)
-                {
-                    var status = SetCurrentThreadCompartmentId(compartmentId);
-                    if (status != 0)
-                    {
-                        throw new InvalidOperationException(
-                            $"Could not enter network compartment {compartmentId}: {new System.ComponentModel.Win32Exception((int)status).Message}");
-                    }
-
-                    compartmentChanged = true;
-                }
-            }
-            catch (EntryPointNotFoundException ex)
-            {
-                throw new InvalidOperationException(
-                    "The current Windows version cannot reproduce the captured UDP network compartment.",
-                    ex);
-            }
+            // The relay socket is created for one captured family and one captured
+            // interface. Dual mode would let the OS silently reach an IPv4
+            // destination over an IPv6 socket, bypassing the pinned interface, so
+            // the family is kept exactly as captured.
+            socket.DualMode = false;
         }
 
-        try
-        {
-            socket = new Socket(addressFamily, SocketType.Dgram, ProtocolType.Udp);
-            if (addressFamily == AddressFamily.InterNetworkV6)
-            {
-                socket.DualMode = true;
-            }
-
-            return socket;
-        }
-        finally
-        {
-            if (compartmentChanged)
-            {
-                var restoreStatus = SetCurrentThreadCompartmentId(previousCompartment);
-                if (restoreStatus != 0)
-                {
-                    socket?.Dispose();
-                    throw new InvalidOperationException(
-                        $"Could not restore the previous UDP network compartment {previousCompartment}.");
-                }
-            }
-        }
+        return socket;
     }
 
     private async Task CleanupLoopAsync(CancellationToken cancellationToken)
@@ -636,771 +709,10 @@ internal sealed class UdpDirectRelay : IDisposable
 
         foreach (var pair in targets)
         {
-            _targetRedirectUnregister?.Invoke(ToRelayFlow(pair.Key));
-        }
-    }
-
-    internal sealed class UdpRelaySocket : IDisposable
-    {
-        private readonly Socket _socket;
-        private readonly UdpRelaySessionKey _sessionKey;
-        private readonly object _targetLifecycleSync;
-        private readonly Func<UdpRelayKey, DirectRelayTarget?> _getTarget;
-        private readonly Func<UdpRelayKey, long?> _getGeneration;
-        private readonly Action<UdpRelayKey> _refreshTarget;
-        private readonly Action<UdpRelayKey> _removeTarget;
-        private readonly Action<UdpRelaySessionKey, UdpRelaySocket> _removeSession;
-        private readonly ConcurrentDictionary<UdpRelayKey, byte> _relayOutboundFlows;
-        private readonly Action<RelayOutboundFlow>? _outboundBypassRegister;
-        private readonly Action<RelayOutboundFlow>? _outboundBypassUnregister;
-        private readonly TrafficCounter _trafficCounter;
-        private readonly PacketWakeSignal? _packetWakeSignal;
-        private readonly Func<DirectRelayTarget, IPEndPoint, ReadOnlyMemory<byte>, bool>? _responseInjector;
-        private readonly Func<DirectRelayTarget, bool>? _responseValidator;
-        private readonly Action<DirectRelayTarget, IPEndPoint, ReadOnlyMemory<byte>, SocketError>? _errorInjector;
-        private readonly Action<string>? _detailLog;
-        private readonly Action<string> _warningLog;
-        private readonly Action<string> _errorLog;
-        private readonly TimeProvider _timeProvider;
-        private CancellationTokenSource? _runCts;
-        private readonly object _sync = new();
-        private readonly Queue<UdpSendItem> _sendQueue = [];
-        private readonly SemaphoreSlim _sendSignal = new(0);
-        private readonly Dictionary<UdpRelayKey, RelayOutboundFlow[]> _outboundFlows = [];
-        private readonly int _maxQueuedSends;
-        private long _queuedBytes;
-        private DirectRelayTarget _sessionTarget;
-        private DateTimeOffset _lastSendStatsLog;
-        private DateTimeOffset _lastReceiveStatsLog;
-        private DateTimeOffset _lastUnregisteredResponseLog;
-        private long _upBytes;
-        private long _downBytes;
-        private long _firstSendTimestamp;
-        private long _firstResponseTimestamp;
-        private bool _sniProbeFinished;
-        private int _disposed;
-
-        public UdpRelaySocket(
-            Socket socket,
-            UdpRelaySessionKey sessionKey,
-            DirectRelayTarget target,
-            object targetLifecycleSync,
-            ConcurrentDictionary<UdpRelayKey, byte> relayOutboundFlows,
-            Func<UdpRelayKey, DirectRelayTarget?> getTarget,
-            Func<UdpRelayKey, long?> getGeneration,
-            Action<UdpRelayKey> refreshTarget,
-            Action<UdpRelayKey> removeTarget,
-            Action<UdpRelaySessionKey, UdpRelaySocket> removeSession,
-            Action<RelayOutboundFlow>? outboundBypassRegister,
-            Action<RelayOutboundFlow>? outboundBypassUnregister,
-            TrafficCounter trafficCounter,
-            PacketWakeSignal? packetWakeSignal,
-            Func<DirectRelayTarget, IPEndPoint, ReadOnlyMemory<byte>, bool>? responseInjector,
-            Func<DirectRelayTarget, bool>? responseValidator,
-            Action<DirectRelayTarget, IPEndPoint, ReadOnlyMemory<byte>, SocketError>? errorInjector,
-            Action<string>? detailLog,
-            Action<string> warningLog,
-            Action<string> errorLog,
-            TimeProvider timeProvider,
-            int maxQueuedSends)
-        {
-            _socket = socket;
-            _sessionKey = sessionKey;
-            _sessionTarget = target;
-            _targetLifecycleSync = targetLifecycleSync;
-            _getTarget = getTarget;
-            _getGeneration = getGeneration;
-            _refreshTarget = refreshTarget;
-            _removeTarget = removeTarget;
-            _removeSession = removeSession;
-            _relayOutboundFlows = relayOutboundFlows;
-            _outboundBypassRegister = outboundBypassRegister;
-            _outboundBypassUnregister = outboundBypassUnregister;
-            _trafficCounter = trafficCounter;
-            _packetWakeSignal = packetWakeSignal;
-            _responseInjector = responseInjector;
-            _responseValidator = responseValidator;
-            _errorInjector = errorInjector;
-            _detailLog = detailLog;
-            _warningLog = warningLog;
-            _errorLog = errorLog;
-            _timeProvider = timeProvider;
-            _maxQueuedSends = maxQueuedSends;
+            CloseLeaseTelemetry(pair.Key, "relayDisposed");
         }
 
-        public int TargetCount
-        {
-            get
-            {
-                lock (_sync)
-                {
-                    return _outboundFlows.Count;
-                }
-            }
-        }
-
-        public bool MatchesSession(DirectRelayTarget target)
-        {
-            return target.AdapterHandle == _sessionKey.AdapterHandle
-                && target.Dot1q == _sessionKey.Dot1q
-                && target.SubInterfaceIndex == _sessionKey.SubInterfaceIndex
-                && target.CompartmentId == _sessionKey.CompartmentId
-                && (target.WireAddressFamily == 0
-                    || _sessionKey.WireAddressFamily == 0
-                    || target.WireAddressFamily == _sessionKey.WireAddressFamily)
-                && (target.ProcessId == 0
-                    || _sessionKey.ProcessId == 0
-                    || (uint)target.ProcessId == _sessionKey.ProcessId)
-                && Equals(target.ClientAddress, _sessionKey.ClientAddress)
-                && target.ClientPort == _sessionKey.ClientPort;
-        }
-
-        public void Start(CancellationToken cancellationToken)
-        {
-            if (_runCts is not null)
-            {
-                throw new InvalidOperationException("UDP relay socket is already running.");
-            }
-
-            var runCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            _runCts = runCts;
-            var token = runCts.Token;
-            _ = Task.Run(() => SendLoopAsync(token), CancellationToken.None);
-            _ = Task.Run(() => ReceiveRemoteLoopAsync(token), CancellationToken.None);
-        }
-
-        public void Enqueue(
-            UdpRelayKey key,
-            DirectRelayTarget target,
-            long generation,
-            byte[] payload,
-            IPEndPoint remoteEndPoint,
-            long submittedTimestamp)
-        {
-            lock (_sync)
-            {
-                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-                if (_sendQueue.Count >= _maxQueuedSends
-                    || payload.Length > MaxQueuedBytesPerSession - _queuedBytes)
-                {
-                    throw new UdpQueueFullException(
-                        $"UDP relay send queue is full for {_sessionKey}.");
-                }
-
-                _sessionTarget = target;
-                RegisterOutboundFlowsLocked(key, remoteEndPoint);
-                _sendQueue.Enqueue(new UdpSendItem(
-                    key,
-                    target,
-                    generation,
-                    payload,
-                    remoteEndPoint,
-                    submittedTimestamp));
-                _queuedBytes += payload.Length;
-            }
-
-            Pulse(_sendSignal);
-        }
-
-        public void SendInitial(
-            UdpRelayKey key,
-            DirectRelayTarget target,
-            long generation,
-            byte[] payload,
-            IPEndPoint remoteEndPoint,
-            long submittedTimestamp)
-        {
-            var item = new UdpSendItem(
-                key,
-                target,
-                generation,
-                payload,
-                remoteEndPoint,
-                submittedTimestamp);
-            lock (_sync)
-            {
-                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-                _sessionTarget = target;
-                RegisterOutboundFlowsLocked(key, remoteEndPoint);
-            }
-
-            try
-            {
-                SendItemCore(item, CancellationToken.None);
-            }
-            catch
-            {
-                RemoveTarget(key);
-                throw;
-            }
-        }
-
-        public void RemoveTarget(UdpRelayKey key)
-        {
-            RelayOutboundFlow[]? flows;
-            List<UdpSendItem>? kept = null;
-            lock (_sync)
-            {
-                if (!_outboundFlows.Remove(key, out flows))
-                {
-                    return;
-                }
-
-                if (_sendQueue.Count > 0)
-                {
-                    kept = [];
-                    while (_sendQueue.Count > 0)
-                    {
-                        var item = _sendQueue.Dequeue();
-                        if (item.Key.Equals(key))
-                        {
-                            _queuedBytes -= item.Payload.Length;
-                        }
-                        else
-                        {
-                            kept.Add(item);
-                        }
-                    }
-
-                    foreach (var item in kept)
-                    {
-                        _sendQueue.Enqueue(item);
-                    }
-                }
-            }
-
-            UnregisterOutboundFlows(flows);
-        }
-
-        private void RegisterOutboundFlowsLocked(UdpRelayKey key, IPEndPoint remoteEndPoint)
-        {
-            if (_outboundFlows.ContainsKey(key))
-            {
-                return;
-            }
-
-            if (_socket.LocalEndPoint is not IPEndPoint localEndPoint)
-            {
-                throw new InvalidOperationException("UDP relay socket has no local endpoint.");
-            }
-
-            var localAddress = NetworkAddress.Normalize(localEndPoint.Address);
-            var wildcardAddress = localAddress.AddressFamily == AddressFamily.InterNetwork
-                ? IPAddress.Any
-                : IPAddress.IPv6Any;
-            List<RelayOutboundFlow> flows =
-            [
-                new RelayOutboundFlow(
-                    key.AdapterHandle,
-                    PacketView.ProtocolUdp,
-                    localAddress,
-                    remoteEndPoint.Address,
-                    (ushort)localEndPoint.Port,
-                    (ushort)remoteEndPoint.Port,
-                    key.Dot1q,
-                    key.SubInterfaceIndex,
-                    key.CompartmentId,
-                    key.WireAddressFamily,
-                    processId: key.ProcessId,
-                    flowId: key.FlowId)
-            ];
-
-            if (!localAddress.Equals(wildcardAddress))
-            {
-                flows.Add(new RelayOutboundFlow(
-                    key.AdapterHandle,
-                    PacketView.ProtocolUdp,
-                    wildcardAddress,
-                    remoteEndPoint.Address,
-                    (ushort)localEndPoint.Port,
-                    (ushort)remoteEndPoint.Port,
-                    key.Dot1q,
-                    key.SubInterfaceIndex,
-                    key.CompartmentId,
-                    key.WireAddressFamily,
-                    processId: key.ProcessId,
-                    flowId: key.FlowId));
-            }
-
-            _outboundFlows[key] = flows.ToArray();
-            foreach (var flow in _outboundFlows[key])
-            {
-                _relayOutboundFlows[new UdpRelayKey(
-                    flow.AdapterHandle,
-                    flow.Dot1q,
-                    flow.LocalAddress,
-                    flow.LocalPort,
-                    flow.RemoteAddress,
-                    flow.RemotePort,
-                    flow.SubInterfaceIndex,
-                    flow.CompartmentId,
-                    flow.WireAddressFamily,
-                    flow.ProcessId)] = 0;
-                _outboundBypassRegister?.Invoke(flow);
-            }
-        }
-
-        private void UnregisterOutboundFlows(IReadOnlyList<RelayOutboundFlow> flows)
-        {
-            foreach (var flow in flows)
-            {
-                _relayOutboundFlows.TryRemove(
-                    new UdpRelayKey(
-                        flow.AdapterHandle,
-                        flow.Dot1q,
-                        flow.LocalAddress,
-                        flow.LocalPort,
-                        flow.RemoteAddress,
-                        flow.RemotePort,
-                        flow.SubInterfaceIndex,
-                        flow.CompartmentId,
-                        flow.WireAddressFamily,
-                        flow.ProcessId),
-                    out _);
-                try
-                {
-                    _outboundBypassUnregister?.Invoke(flow);
-                }
-                catch (Exception ex)
-                {
-                    _errorLog($"UDP relay outbound bypass cleanup failed flow={flow}: {ex.Message}");
-                }
-            }
-        }
-
-        private async Task SendLoopAsync(CancellationToken cancellationToken)
-        {
-            try
-            {
-                while (!cancellationToken.IsCancellationRequested)
-                {
-                    await _sendSignal.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    UdpSendItem? item;
-                    lock (_sync)
-                    {
-                        if (Volatile.Read(ref _disposed) != 0)
-                        {
-                            return;
-                        }
-
-                        item = _sendQueue.Count > 0 ? _sendQueue.Dequeue() : null;
-                        if (item is not null)
-                        {
-                            _queuedBytes -= item.Payload.Length;
-                        }
-                    }
-
-                    if (item is null)
-                    {
-                        continue;
-                    }
-
-                    Exception? failure = null;
-                    lock (_targetLifecycleSync)
-                    {
-                        lock (_sync)
-                        {
-                            if (Volatile.Read(ref _disposed) != 0
-                                || _getGeneration(item.Key) != item.Generation
-                                || !_outboundFlows.ContainsKey(item.Key))
-                            {
-                                continue;
-                            }
-
-                            try
-                            {
-                                SendItemCore(item, cancellationToken);
-                            }
-                            catch (OperationCanceledException)
-                            {
-                                throw;
-                            }
-                            catch (Exception ex)
-                            {
-                                failure = ex;
-                            }
-                        }
-                    }
-
-                    if (failure is null)
-                    {
-                        continue;
-                    }
-
-                    if (failure is SocketException socketException)
-                    {
-                        _errorInjector?.Invoke(
-                            item.Target,
-                            item.RemoteEndPoint,
-                            item.Payload,
-                            socketException.SocketErrorCode);
-                    }
-
-                    _errorLog(
-                        $"UDP relay send failed for {item.Key.ClientAddress}:{item.Key.ClientPort} -> {item.Key.RemoteAddress}:{item.Key.RemotePort}: {failure.Message}");
-                    if (_getGeneration(item.Key) == item.Generation)
-                    {
-                        _removeTarget(item.Key);
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-        }
-
-        private int SendItemCore(UdpSendItem item, CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            ProbeClientSni(item.Target, item.Payload);
-            var sent = _socket.SendTo(
-                item.Payload,
-                SocketFlags.None,
-                item.RemoteEndPoint);
-            if (sent != item.Payload.Length)
-            {
-                throw new IOException($"UDP relay sent {sent} of {item.Payload.Length} bytes.");
-            }
-
-            try
-            {
-                Interlocked.Add(ref _upBytes, sent);
-                Interlocked.CompareExchange(ref _firstSendTimestamp, Stopwatch.GetTimestamp(), 0);
-                _trafficCounter.AddUdpUpload(sent);
-                _packetWakeSignal?.Pulse();
-                LogStats(
-                    "SEND",
-                    item.Target,
-                    Stopwatch.GetElapsedTime(item.EnqueuedTimestamp).TotalMilliseconds);
-            }
-            catch (Exception ex)
-            {
-                try
-                {
-                    _errorLog($"UDP relay post-send accounting failed: {ex.Message}");
-                }
-                catch
-                {
-                }
-            }
-
-            return sent;
-        }
-
-        private void ProbeClientSni(DirectRelayTarget target, ReadOnlySpan<byte> payload)
-        {
-            if (_sniProbeFinished || payload.IsEmpty)
-            {
-                return;
-            }
-
-            _sniProbeFinished = true;
-            if (TlsSniParser.TryGetDtlsServerName(payload, out var serverName))
-            {
-                _errorLog(
-                    $"APP UDP SNI app={target.AppLabel} appLocal={target.ClientEndpoint} client={_sessionKey.ClientAddress}:{_sessionKey.ClientPort} target={target.RemoteEndpoint} domain={serverName}");
-            }
-        }
-
-        private async Task ReceiveRemoteLoopAsync(CancellationToken cancellationToken)
-        {
-            var buffer = new byte[65535];
-            EndPoint sourceEndPoint = new IPEndPoint(
-                _socket.AddressFamily == AddressFamily.InterNetwork
-                    ? IPAddress.Any
-                    : IPAddress.IPv6Any,
-                0);
-
-            while (!cancellationToken.IsCancellationRequested)
-            {
-                SocketReceiveFromResult result;
-                try
-                {
-                    result = await _socket.ReceiveFromAsync(
-                        buffer,
-                        SocketFlags.None,
-                        sourceEndPoint,
-                        cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-                catch (ObjectDisposedException)
-                {
-                    return;
-                }
-                catch (SocketException ex)
-                {
-                    if (Volatile.Read(ref _disposed) != 0)
-                    {
-                        return;
-                    }
-
-                    _errorLog(
-                        $"UDP relay remote receive failed for {_sessionKey.ClientAddress}:{_sessionKey.ClientPort}: {ex.Message}");
-                    _removeSession(_sessionKey, this);
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    if (Volatile.Read(ref _disposed) != 0)
-                    {
-                        return;
-                    }
-
-                    _errorLog(
-                        $"UDP relay remote receive failed for {_sessionKey.ClientAddress}:{_sessionKey.ClientPort}: {ex.Message}");
-                    _removeSession(_sessionKey, this);
-                    return;
-                }
-
-                if (result.RemoteEndPoint is not IPEndPoint remoteEndPoint
-                    || remoteEndPoint.Port == 0
-                    || remoteEndPoint.AddressFamily != _socket.AddressFamily)
-                {
-                    continue;
-                }
-
-                var responseKey = new UdpRelayKey(
-                    _sessionKey.AdapterHandle,
-                    _sessionKey.Dot1q,
-                    _sessionKey.ClientAddress,
-                    _sessionKey.ClientPort,
-                    remoteEndPoint.Address,
-                    (ushort)remoteEndPoint.Port,
-                    _sessionKey.SubInterfaceIndex,
-                    _sessionKey.CompartmentId,
-                    _sessionKey.WireAddressFamily,
-                    _sessionKey.ProcessId);
-                var knownTarget = _getTarget(responseKey);
-                var responseTarget = knownTarget;
-                UdpRelayKey? alternateSourceKey = null;
-                var responseOwnerKey = responseKey;
-                var responseGeneration = knownTarget is null
-                    ? null
-                    : _getGeneration(responseKey);
-                if (knownTarget is null)
-                {
-                    var normalizedRemoteAddress = NetworkAddress.Normalize(remoteEndPoint.Address);
-                    lock (_sync)
-                    {
-                        // Prefer a same-address alternate source port, then fall
-                        // back to any active target in this client session. This
-                        // is intentionally public-network-like: the remote
-                        // address and port are not used as a whitelist.
-                        foreach (var key in _outboundFlows.Keys)
-                        {
-                            if (!key.RemoteAddress.Equals(normalizedRemoteAddress))
-                            {
-                                continue;
-                            }
-
-                            var sameAddressTarget = _getTarget(key);
-                            if (sameAddressTarget is null)
-                            {
-                                continue;
-                            }
-
-                            responseTarget = sameAddressTarget with
-                            {
-                                RemoteAddress = normalizedRemoteAddress,
-                                RemotePort = (ushort)remoteEndPoint.Port,
-                                CreatedAt = _timeProvider.GetUtcNow()
-                            };
-                            alternateSourceKey = key;
-                            responseOwnerKey = key;
-                            responseGeneration = _getGeneration(key);
-                            break;
-                        }
-
-                        if (responseTarget is null)
-                        {
-                            foreach (var key in _outboundFlows.Keys)
-                            {
-                                var openTarget = _getTarget(key);
-                                if (openTarget is null)
-                                {
-                                    continue;
-                                }
-
-                                responseTarget = openTarget with
-                                {
-                                    RemoteAddress = normalizedRemoteAddress,
-                                    RemotePort = (ushort)remoteEndPoint.Port,
-                                    CreatedAt = _timeProvider.GetUtcNow()
-                                };
-                                alternateSourceKey = key;
-                                responseOwnerKey = key;
-                                responseGeneration = _getGeneration(key);
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (responseTarget is null)
-                {
-                    var now = _timeProvider.GetUtcNow();
-                    if (now - _lastUnregisteredResponseLog >= TimeSpan.FromSeconds(5))
-                    {
-                        _lastUnregisteredResponseLog = now;
-                        _warningLog(
-                            $"UDP relay dropped response from unregistered endpoint {remoteEndPoint} for {_sessionKey}.");
-                    }
-                    continue;
-                }
-
-                if (responseGeneration is null
-                    || _getGeneration(responseOwnerKey) != responseGeneration)
-                {
-                    continue;
-                }
-
-                responseTarget = responseTarget with { CreatedAt = _timeProvider.GetUtcNow() };
-                if (knownTarget is not null)
-                {
-                    _refreshTarget(responseKey);
-                }
-                else if (alternateSourceKey is { } alternativeKey)
-                {
-                    _refreshTarget(alternativeKey);
-                    if (knownTarget is null
-                        && !alternativeKey.RemoteAddress.Equals(
-                            NetworkAddress.Normalize(remoteEndPoint.Address)))
-                    {
-                        _detailLog?.Invoke(
-                            $"UDP relay accepted open-policy response {remoteEndPoint} for {_sessionKey}.");
-                    }
-                }
-
-                Interlocked.Add(ref _downBytes, result.ReceivedBytes);
-                _trafficCounter.AddUdpDownload(result.ReceivedBytes);
-
-                if (_responseInjector is null)
-                {
-                    _errorLog(
-                        $"UDP relay has no response injector for app={responseTarget.AppLabel} appLocal={responseTarget.ClientEndpoint} from={remoteEndPoint}.");
-                    _removeSession(_sessionKey, this);
-                    return;
-                }
-
-                try
-                {
-                    if (_responseValidator is not null && !_responseValidator(responseTarget))
-                    {
-                        _warningLog(
-                            $"UDP relay response owner is no longer valid for app={responseTarget.AppLabel} appLocal={responseTarget.ClientEndpoint} from={remoteEndPoint}.");
-                        _removeSession(_sessionKey, this);
-                        return;
-                    }
-
-                    var payload = buffer.AsMemory(0, result.ReceivedBytes).ToArray();
-                    if (!_responseInjector(responseTarget, remoteEndPoint, payload))
-                    {
-                        _errorLog(
-                            $"UDP relay response injection failed for app={responseTarget.AppLabel} appLocal={responseTarget.ClientEndpoint} from={remoteEndPoint}.");
-                        if (knownTarget is not null
-                            && _getGeneration(responseKey) == responseGeneration)
-                        {
-                            _removeTarget(responseKey);
-                        }
-
-                        continue;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _errorLog(
-                        $"UDP relay response handling failed for app={responseTarget.AppLabel} appLocal={responseTarget.ClientEndpoint} from={remoteEndPoint}: {ex.Message}");
-                    if (knownTarget is not null
-                        && _getGeneration(responseKey) == responseGeneration)
-                    {
-                        _removeTarget(responseKey);
-                    }
-
-                    continue;
-                }
-
-                _packetWakeSignal?.Pulse();
-                var receivedAt = Stopwatch.GetTimestamp();
-                Interlocked.CompareExchange(ref _firstResponseTimestamp, receivedAt, 0);
-                var firstSendAt = Interlocked.Read(ref _firstSendTimestamp);
-                var responseLatencyMs = firstSendAt == 0
-                    ? 0
-                    : Stopwatch.GetElapsedTime(firstSendAt, receivedAt).TotalMilliseconds;
-                LogStats("RECV", responseTarget, responseLatencyMs);
-            }
-        }
-
-        private void LogStats(string direction, DirectRelayTarget target, double latencyMs)
-        {
-            var now = _timeProvider.GetUtcNow();
-            if (_detailLog is null)
-            {
-                return;
-            }
-
-            ref var lastStatsLog = ref (direction == "RECV" ? ref _lastReceiveStatsLog : ref _lastSendStatsLog);
-            if (lastStatsLog != default && now - lastStatsLog < TimeSpan.FromSeconds(5))
-            {
-                return;
-            }
-
-            lastStatsLog = now;
-            _detailLog(
-                $"DIRECT UDP {direction} app={target.AppLabel} appLocal={target.ClientEndpoint} client={_sessionKey.ClientAddress}:{_sessionKey.ClientPort} target={target.RemoteEndpoint} relayProcess={Environment.ProcessId} latencyMs={latencyMs:F2} up={Interlocked.Read(ref _upBytes)} down={Interlocked.Read(ref _downBytes)}");
-        }
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            {
-                return;
-            }
-
-            RelayOutboundFlow[] flows;
-            lock (_sync)
-            {
-                _sendQueue.Clear();
-                _queuedBytes = 0;
-                flows = _outboundFlows.Values.SelectMany(static item => item).ToArray();
-                _outboundFlows.Clear();
-            }
-
-            var runCts = Interlocked.Exchange(ref _runCts, null);
-            runCts?.Cancel();
-            runCts?.Dispose();
-            _socket.Dispose();
-            Pulse(_sendSignal);
-            UnregisterOutboundFlows(flows);
-        }
-
-        private static void Pulse(SemaphoreSlim semaphore)
-        {
-            try
-            {
-                semaphore.Release();
-            }
-            catch (SemaphoreFullException)
-            {
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-        }
-
-        private sealed record UdpSendItem(
-            UdpRelayKey Key,
-            DirectRelayTarget Target,
-            long Generation,
-            byte[] Payload,
-            IPEndPoint RemoteEndPoint,
-            long EnqueuedTimestamp);
-
+        _relayOutboundLocalEndpoints.Clear();
     }
 
     private sealed class UdpQueueFullException : InvalidOperationException
@@ -1411,41 +723,19 @@ internal sealed class UdpDirectRelay : IDisposable
         }
     }
 
-    [System.Runtime.InteropServices.DllImport("iphlpapi.dll")]
-    private static extern uint GetCurrentThreadCompartmentId();
-
-    [System.Runtime.InteropServices.DllImport("iphlpapi.dll")]
-    private static extern uint SetCurrentThreadCompartmentId(uint compartmentId);
-
     private static bool TargetMatches(DirectRelayTarget left, DirectRelayTarget right)
     {
         return left.ProcessId == right.ProcessId
             && left.ProcessName.Equals(right.ProcessName, StringComparison.OrdinalIgnoreCase)
             && left.ProcessPath.Equals(right.ProcessPath, StringComparison.OrdinalIgnoreCase)
-            && left.AdapterHandle == right.AdapterHandle
-            && left.Dot1q == right.Dot1q
+            && left.InterfaceIndex == right.InterfaceIndex
+            && left.SubInterfaceIndex == right.SubInterfaceIndex
             && Equals(left.ClientAddress, right.ClientAddress)
             && left.ClientPort == right.ClientPort
             && Equals(left.RemoteAddress, right.RemoteAddress)
             && left.RemotePort == right.RemotePort
-            && left.WireAddressFamily == right.WireAddressFamily
             && left.ProcessStartTimeUtcTicks == right.ProcessStartTimeUtcTicks;
     }
 
-    private static RelayOutboundFlow ToRelayFlow(UdpRelayKey key)
-    {
-        return new RelayOutboundFlow(
-            key.AdapterHandle,
-            PacketView.ProtocolUdp,
-            key.ClientAddress,
-            key.RemoteAddress,
-            key.ClientPort,
-            key.RemotePort,
-            key.Dot1q,
-            key.SubInterfaceIndex,
-            key.CompartmentId,
-            key.WireAddressFamily,
-            key.ProcessId,
-            key.FlowId);
-    }
+    private readonly record struct RelayOwnedUdpEndpoint(IPAddress Address, ushort Port);
 }

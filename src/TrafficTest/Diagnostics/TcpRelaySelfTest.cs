@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -41,16 +42,10 @@ internal static class TcpRelaySelfTest
                 DateTimeOffset.UtcNow,
                 ClientAddress: IPAddress.Loopback,
                 ClientPort: clientPort,
-                AdapterHandle: IntPtr.Zero,
-                LinkHeader: new byte[]
-                {
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x08, 0x00
-                });
+                RequireInterfacePinning: false);
             var flowKey = new TcpRelayKey(
-                IntPtr.Zero,
-                0,
+                interfaceIndex: 0,
+                subInterfaceIndex: 0,
                 IPAddress.Loopback,
                 IPAddress.Loopback,
                 clientPort,
@@ -205,7 +200,10 @@ internal static class TcpRelaySelfTest
                 timeout.Token).ConfigureAwait(false);
             await TestUnavailableSourceAddressFallbackAsync(timeout.Token).ConfigureAwait(false);
             await TestOutboundFlowCleanupAfterConnectFailureAsync(timeout.Token).ConfigureAwait(false);
-            Console.WriteLine("PASS: TCP relay handshake, bidirectional data, ACK/retransmission, client FIN transition, local-address fallback, and failed-connect cleanup.");
+            await TestTcpSequenceWraparoundAsync(timeout.Token).ConfigureAwait(false);
+            await TestPureAckDoesNotAmplifyAsync(timeout.Token).ConfigureAwait(false);
+            await TestIpv6TcpRelayAsync(timeout.Token).ConfigureAwait(false);
+            Console.WriteLine("PASS: TCP relay handshake, bidirectional data, ACK/retransmission, client FIN transition, local-address fallback, failed-connect cleanup, sequence wraparound, no pure-ACK amplification, and IPv6 relay.");
             return 0;
         }
         catch (Exception ex)
@@ -218,6 +216,447 @@ internal static class TcpRelaySelfTest
             serverSocket?.Dispose();
             listener.Stop();
         }
+    }
+
+    /// <summary>
+    /// Proves that outbound TCP sequence numbers are tracked in 64 bits.
+    ///
+    /// The remote initial sequence is chosen so the first data segment starts four
+    /// bytes below the 32-bit boundary and straddles it. A 32-bit accumulator wraps
+    /// to a small value there and the segment is then rewritten or dropped; the
+    /// 64-bit accumulator keeps counting and only the wire value is truncated.
+    /// </summary>
+    private static async Task TestTcpSequenceWraparoundAsync(CancellationToken cancellationToken)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var serverPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var synAckReceived = new TaskCompletionSource<TcpSegment>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var serverDataSegments = new List<TcpSegment>();
+        var serverDataLock = new object();
+
+        using var relay = new TcpDirectRelay(log: _ => { });
+        relay.SetPacketInjector((_, segment) =>
+        {
+            if ((segment.Flags & (PacketView.TcpFlagSyn | PacketView.TcpFlagAck))
+                == (PacketView.TcpFlagSyn | PacketView.TcpFlagAck))
+            {
+                synAckReceived.TrySetResult(segment);
+            }
+            else if (segment.Payload.Length > 0)
+            {
+                lock (serverDataLock)
+                {
+                    serverDataSegments.Add(segment);
+                }
+            }
+
+            return true;
+        });
+        relay.SetOutboundBypass(_ => { }, _ => { });
+
+        using var relayCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        relay.Start(relayCancellation.Token);
+
+        Socket? serverSocket = null;
+        try
+        {
+            const ushort clientPort = 40231;
+            const uint clientInitialSequence = 4000;
+            const uint remoteInitialSequence = uint.MaxValue - 4;
+            var target = new DirectRelayTarget(
+                IPAddress.Loopback,
+                (ushort)serverPort,
+                DateTimeOffset.UtcNow,
+                ClientAddress: IPAddress.Loopback,
+                ClientPort: clientPort,
+                RequireInterfacePinning: false);
+            var flowKey = new TcpRelayKey(
+                interfaceIndex: 0,
+                subInterfaceIndex: 0,
+                IPAddress.Loopback,
+                IPAddress.Loopback,
+                clientPort,
+                (ushort)serverPort);
+
+            var acceptedTask = listener.AcceptSocketAsync(cancellationToken).AsTask();
+            relay.RegisterSyn(
+                flowKey,
+                new TcpClientKey(IPAddress.Loopback, clientPort),
+                target,
+                clientInitialSequence,
+                65535,
+                cancellationToken,
+                clientMss: 536,
+                remoteInitialSequenceOverride: remoteInitialSequence);
+
+            serverSocket = await acceptedTask.ConfigureAwait(false);
+            var synAck = await synAckReceived.Task
+                .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken)
+                .ConfigureAwait(false);
+            Assert(
+                synAck.SequenceNumber == remoteInitialSequence,
+                $"The SYN-ACK did not carry the overridden initial sequence: {synAck.SequenceNumber:x8}.");
+            Assert(
+                synAck.AcknowledgmentNumber == clientInitialSequence + 1,
+                "The wraparound SYN-ACK acknowledgement is incorrect.");
+
+            var clientNextSequence = clientInitialSequence + 1u;
+            var firstServerSequence = unchecked(synAck.SequenceNumber + 1u);
+            relay.TryGetConnection(flowKey, out var connection);
+            connection.SendClientSegment(new TcpSegment(
+                clientNextSequence,
+                firstServerSequence,
+                PacketView.TcpFlagAck,
+                65535,
+                0,
+                ReadOnlyMemory<byte>.Empty,
+                ReadOnlyMemory<byte>.Empty));
+
+            var spanPayload = "wrap-across-zero"u8.ToArray();
+            await serverSocket.SendAsync(spanPayload, SocketFlags.None, cancellationToken).ConfigureAwait(false);
+            var spanningSegment = await WaitForServerPayloadAsync(
+                serverDataSegments,
+                serverDataLock,
+                payload => payload.Span.SequenceEqual(spanPayload),
+                cancellationToken).ConfigureAwait(false);
+            Assert(
+                spanningSegment.SequenceNumber == firstServerSequence,
+                $"The segment that straddles the 32-bit boundary used sequence {spanningSegment.SequenceNumber:x8} " +
+                $"instead of {firstServerSequence:x8}.");
+
+            var afterBoundarySequence = unchecked(firstServerSequence + (uint)spanPayload.Length);
+            Assert(
+                afterBoundarySequence == 12u,
+                $"The wraparound probe arithmetic is wrong: expected 0x0C, got {afterBoundarySequence:x8}.");
+            connection.SendClientSegment(new TcpSegment(
+                clientNextSequence,
+                afterBoundarySequence,
+                PacketView.TcpFlagAck,
+                65535,
+                0,
+                ReadOnlyMemory<byte>.Empty,
+                ReadOnlyMemory<byte>.Empty));
+
+            var afterWrapPayload = "after-wrap"u8.ToArray();
+            await serverSocket.SendAsync(afterWrapPayload, SocketFlags.None, cancellationToken).ConfigureAwait(false);
+            var afterWrapSegment = await WaitForServerPayloadAsync(
+                serverDataSegments,
+                serverDataLock,
+                payload => payload.Span.SequenceEqual(afterWrapPayload),
+                cancellationToken).ConfigureAwait(false);
+            Assert(
+                afterWrapSegment.SequenceNumber == afterBoundarySequence,
+                $"The post-wraparound segment used sequence {afterWrapSegment.SequenceNumber:x8} " +
+                $"instead of {afterBoundarySequence:x8}.");
+
+            connection.SendClientSegment(new TcpSegment(
+                clientNextSequence,
+                unchecked(afterBoundarySequence + (uint)afterWrapPayload.Length),
+                PacketView.TcpFlagAck,
+                65535,
+                0,
+                ReadOnlyMemory<byte>.Empty,
+                ReadOnlyMemory<byte>.Empty));
+            Assert(
+                !connection.IsClosed,
+                "The TCP relay closed a connection whose sequence space wrapped.");
+        }
+        finally
+        {
+            serverSocket?.Dispose();
+            listener.Stop();
+        }
+    }
+
+    /// <summary>
+    /// A pure ACK that acknowledges exactly what was already acknowledged needs no
+    /// reply. Answering it doubled the injected packet count in each direction, so
+    /// this asserts the ACK is absorbed without producing an injection.
+    /// </summary>
+    private static async Task TestPureAckDoesNotAmplifyAsync(CancellationToken cancellationToken)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var serverPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var synAckReceived = new TaskCompletionSource<TcpSegment>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var injectionCount = 0;
+
+        using var relay = new TcpDirectRelay(log: _ => { });
+        relay.SetPacketInjector((_, segment) =>
+        {
+            if ((segment.Flags & (PacketView.TcpFlagSyn | PacketView.TcpFlagAck))
+                == (PacketView.TcpFlagSyn | PacketView.TcpFlagAck))
+            {
+                synAckReceived.TrySetResult(segment);
+            }
+
+            Interlocked.Increment(ref injectionCount);
+            return true;
+        });
+        relay.SetOutboundBypass(_ => { }, _ => { });
+
+        using var relayCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        relay.Start(relayCancellation.Token);
+
+        Socket? serverSocket = null;
+        try
+        {
+            const ushort clientPort = 40232;
+            const uint clientInitialSequence = 5000;
+            var target = new DirectRelayTarget(
+                IPAddress.Loopback,
+                (ushort)serverPort,
+                DateTimeOffset.UtcNow,
+                ClientAddress: IPAddress.Loopback,
+                ClientPort: clientPort,
+                RequireInterfacePinning: false);
+            var flowKey = new TcpRelayKey(
+                interfaceIndex: 0,
+                subInterfaceIndex: 0,
+                IPAddress.Loopback,
+                IPAddress.Loopback,
+                clientPort,
+                (ushort)serverPort);
+
+            var acceptedTask = listener.AcceptSocketAsync(cancellationToken).AsTask();
+            relay.RegisterSyn(
+                flowKey,
+                new TcpClientKey(IPAddress.Loopback, clientPort),
+                target,
+                clientInitialSequence,
+                65535,
+                cancellationToken);
+
+            serverSocket = await acceptedTask.ConfigureAwait(false);
+            var synAck = await synAckReceived.Task
+                .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken)
+                .ConfigureAwait(false);
+            var clientNextSequence = clientInitialSequence + 1u;
+            var serverNextSequence = synAck.SequenceNumber + 1u;
+            relay.TryGetConnection(flowKey, out var connection);
+            connection.SendClientSegment(new TcpSegment(
+                clientNextSequence,
+                serverNextSequence,
+                PacketView.TcpFlagAck,
+                65535,
+                0,
+                ReadOnlyMemory<byte>.Empty,
+                ReadOnlyMemory<byte>.Empty));
+
+            // Let the handshake acknowledgement settle before the baseline is read.
+            await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+            var baseline = Volatile.Read(ref injectionCount);
+
+            for (var index = 0; index < 10; index++)
+            {
+                connection.SendClientSegment(new TcpSegment(
+                    clientNextSequence,
+                    serverNextSequence,
+                    PacketView.TcpFlagAck,
+                    65535,
+                    0,
+                    ReadOnlyMemory<byte>.Empty,
+                    ReadOnlyMemory<byte>.Empty));
+            }
+
+            await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+            var afterPureAcks = Volatile.Read(ref injectionCount);
+            Assert(
+                afterPureAcks == baseline,
+                $"Ten pure ACKs produced {afterPureAcks - baseline} injected segment(s); they must produce none.");
+        }
+        finally
+        {
+            serverSocket?.Dispose();
+            listener.Stop();
+        }
+    }
+
+    /// <summary>
+    /// Runs the relay over IPv6 loopback. This covers the family-dependent pieces
+    /// the IPv4 test cannot reach: the IPv6 socket, the 1220-byte MSS floor, and the
+    /// 40-byte IP header used when sizing segments.
+    /// </summary>
+    private static async Task TestIpv6TcpRelayAsync(CancellationToken cancellationToken)
+    {
+        var listener = new TcpListener(IPAddress.IPv6Loopback, 0);
+        try
+        {
+            listener.Start();
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode
+            is SocketError.AddressFamilyNotSupported or SocketError.AddressNotAvailable)
+        {
+            listener.Stop();
+            Console.WriteLine($"SKIP: IPv6 TCP loopback is unavailable ({ex.SocketErrorCode}).");
+            return;
+        }
+
+        var serverPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var synAckReceived = new TaskCompletionSource<TcpSegment>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var serverDataSegments = new List<TcpSegment>();
+        var serverDataLock = new object();
+        var finAcknowledged = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var relay = new TcpDirectRelay(log: _ => { });
+        relay.SetPacketInjector((_, segment) =>
+        {
+            if ((segment.Flags & (PacketView.TcpFlagSyn | PacketView.TcpFlagAck))
+                == (PacketView.TcpFlagSyn | PacketView.TcpFlagAck))
+            {
+                synAckReceived.TrySetResult(segment);
+            }
+            else if (segment.Payload.Length > 0)
+            {
+                lock (serverDataLock)
+                {
+                    serverDataSegments.Add(segment);
+                }
+            }
+            else if ((segment.Flags & PacketView.TcpFlagAck) != 0)
+            {
+                finAcknowledged.TrySetResult(true);
+            }
+
+            return true;
+        });
+        relay.SetOutboundBypass(_ => { }, _ => { });
+
+        using var relayCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        relay.Start(relayCancellation.Token);
+
+        Socket? serverSocket = null;
+        try
+        {
+            const ushort clientPort = 40233;
+            const uint clientInitialSequence = 6000;
+            const ushort clientMss = 1440;
+            var target = new DirectRelayTarget(
+                IPAddress.IPv6Loopback,
+                (ushort)serverPort,
+                DateTimeOffset.UtcNow,
+                ClientAddress: IPAddress.IPv6Loopback,
+                ClientPort: clientPort,
+                RequireInterfacePinning: false);
+            var flowKey = new TcpRelayKey(
+                interfaceIndex: 0,
+                subInterfaceIndex: 0,
+                IPAddress.IPv6Loopback,
+                IPAddress.IPv6Loopback,
+                clientPort,
+                (ushort)serverPort);
+
+            var acceptedTask = listener.AcceptSocketAsync(cancellationToken).AsTask();
+            relay.RegisterSyn(
+                flowKey,
+                new TcpClientKey(IPAddress.IPv6Loopback, clientPort),
+                target,
+                clientInitialSequence,
+                65535,
+                cancellationToken,
+                clientMss: clientMss);
+
+            serverSocket = await acceptedTask.ConfigureAwait(false);
+            var synAck = await synAckReceived.Task
+                .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken)
+                .ConfigureAwait(false);
+            Assert(
+                synAck.AcknowledgmentNumber == clientInitialSequence + 1,
+                "The IPv6 SYN-ACK acknowledgement is incorrect.");
+            Assert(
+                synAck.Options.Length >= 4 && synAck.Options.Span[0] == 2 && synAck.Options.Span[1] == 4,
+                "The IPv6 SYN-ACK did not advertise an MSS option.");
+            var advertisedMss = BinaryPrimitives.ReadUInt16BigEndian(synAck.Options.Span.Slice(2, 2));
+            Assert(
+                advertisedMss >= PacketView.DefaultIpv6TcpMss && advertisedMss <= clientMss,
+                $"The IPv6 SYN-ACK advertised MSS {advertisedMss}, outside [{PacketView.DefaultIpv6TcpMss}, {clientMss}].");
+
+            var clientNextSequence = clientInitialSequence + 1u;
+            var serverNextSequence = synAck.SequenceNumber + 1u;
+            relay.TryGetConnection(flowKey, out var connection);
+            connection.SendClientSegment(new TcpSegment(
+                clientNextSequence,
+                serverNextSequence,
+                PacketView.TcpFlagAck,
+                65535,
+                0,
+                ReadOnlyMemory<byte>.Empty,
+                ReadOnlyMemory<byte>.Empty));
+
+            var clientPayload = "ipv6-hello"u8.ToArray();
+            connection.SendClientSegment(new TcpSegment(
+                clientNextSequence,
+                serverNextSequence,
+                PacketView.TcpFlagPsh | PacketView.TcpFlagAck,
+                65535,
+                0,
+                clientPayload,
+                ReadOnlyMemory<byte>.Empty));
+            var receivedClientPayload = new byte[clientPayload.Length];
+            await ReadExactAsync(serverSocket, receivedClientPayload, cancellationToken).ConfigureAwait(false);
+            Assert(
+                receivedClientPayload.SequenceEqual(clientPayload),
+                "The IPv6 client payload was not forwarded to the test server.");
+
+            var clientDataEnd = clientNextSequence + (uint)clientPayload.Length;
+            var serverPayload = "ipv6-world"u8.ToArray();
+            await serverSocket.SendAsync(serverPayload, SocketFlags.None, cancellationToken).ConfigureAwait(false);
+            var serverSegment = await WaitForServerPayloadAsync(
+                serverDataSegments,
+                serverDataLock,
+                payload => payload.Span.SequenceEqual(serverPayload),
+                cancellationToken).ConfigureAwait(false);
+            Assert(
+                serverSegment.SequenceNumber == serverNextSequence,
+                "The IPv6 server payload used an unexpected sequence number.");
+
+            connection.SendClientSegment(new TcpSegment(
+                clientDataEnd,
+                serverSegment.SequenceNumber + (uint)serverPayload.Length,
+                PacketView.TcpFlagFin | PacketView.TcpFlagAck,
+                65535,
+                0,
+                ReadOnlyMemory<byte>.Empty,
+                ReadOnlyMemory<byte>.Empty));
+            await finAcknowledged.Task
+                .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            serverSocket?.Dispose();
+            listener.Stop();
+        }
+    }
+
+    private static async Task<TcpSegment> WaitForServerPayloadAsync(
+        List<TcpSegment> segments,
+        object segmentsLock,
+        Func<ReadOnlyMemory<byte>, bool> predicate,
+        CancellationToken cancellationToken)
+    {
+        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (segmentsLock)
+            {
+                var match = segments.FirstOrDefault(segment => predicate(segment.Payload));
+                if (match != default)
+                {
+                    return match;
+                }
+            }
+
+            await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+        }
+
+        throw new TimeoutException("Timed out waiting for a server payload to reach the client.");
     }
 
     private static async Task TestUnavailableSourceAddressFallbackAsync(CancellationToken cancellationToken)
@@ -277,7 +716,6 @@ internal static class TcpRelaySelfTest
                 DateTimeOffset.UtcNow,
                 ClientAddress: unavailableSourceAddress,
                 ClientPort: clientPort,
-                AdapterHandle: IntPtr.Zero,
                 InterfaceIndex: interfaceIndex);
             var attempts = TcpDirectRelay.TcpRelayConnection.CreateConnectAttempts(
                 target,
@@ -297,8 +735,8 @@ internal static class TcpRelaySelfTest
                 "TCP fallback did not use the wildcard address last.");
 
             var flowKey = new TcpRelayKey(
-                IntPtr.Zero,
-                0,
+                interfaceIndex: 0,
+                subInterfaceIndex: 0,
                 unavailableSourceAddress,
                 IPAddress.Loopback,
                 clientPort,
@@ -378,10 +816,10 @@ internal static class TcpRelaySelfTest
             DateTimeOffset.UtcNow,
             ClientAddress: clientAddress,
             ClientPort: clientPort,
-            AdapterHandle: IntPtr.Zero);
+            RequireInterfacePinning: false);
         var flowKey = new TcpRelayKey(
-            IntPtr.Zero,
-            0,
+            interfaceIndex: 0,
+            subInterfaceIndex: 0,
             clientAddress,
             IPAddress.Loopback,
             clientPort,

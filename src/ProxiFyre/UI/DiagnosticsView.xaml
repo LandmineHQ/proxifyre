@@ -1,0 +1,222 @@
+<UserControl x:Class="ProxiFyre.DiagnosticsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:ProxiFyre"
+             Background="Transparent">
+    <UserControl.Resources>
+        <local:ToneBrushConverter x:Key="ToneBrush" />
+        <local:ToneSurfaceBrushConverter x:Key="ToneSurface" />
+    </UserControl.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Title + actions -->
+        <Grid Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="诊断" Style="{StaticResource ConsolePageTitleStyle}" />
+                <TextBlock Text="{Binding StatusText}"
+                           Style="{StaticResource ConsoleCaptionStyle}"
+                           Margin="0,2,0,0" />
+            </StackPanel>
+            <StackPanel Grid.Column="1"
+                        Orientation="Horizontal"
+                        VerticalAlignment="Center">
+                <Button Style="{StaticResource ConsoleButtonStyle}"
+                        Content="重新检测"
+                        Click="RerunButton_Click"
+                        IsEnabled="{Binding CanRun}"
+                        Margin="0,0,6,0"
+                        AutomationProperties.Name="重新运行诊断"
+                        ToolTip="重新执行 WinDivert 环境检查。该操作只读，不安装服务、不写注册表。" />
+                <Button Style="{StaticResource ConsoleButtonStyle}"
+                        Content="复制报告"
+                        Click="CopyReportButton_Click"
+                        IsEnabled="{Binding HasReport}"
+                        Margin="0,0,6,0"
+                        AutomationProperties.Name="复制诊断报告"
+                        ToolTip="以纯文本复制最近一次诊断结果。" />
+                <Button Style="{StaticResource ConsoleButtonStyle}"
+                        Content="导出 JSON"
+                        Click="ExportJsonButton_Click"
+                        IsEnabled="{Binding HasReport}"
+                        AutomationProperties.Name="导出诊断 JSON"
+                        ToolTip="把最近一次诊断结果保存为 JSON 文件。" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Environment summary -->
+        <Border Grid.Row="1"
+                Style="{StaticResource ConsolePanelStyle}"
+                Padding="12"
+                Margin="0,0,0,8">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock Text="环境"
+                               Style="{StaticResource ConsoleCaptionStyle}" />
+                    <TextBlock Text="{Binding EnvironmentText}"
+                               Style="{StaticResource ConsoleMonoStyle}"
+                               TextWrapping="Wrap"
+                               Margin="0,3,0,0" />
+                    <TextBlock Text="最近一次检测"
+                               Style="{StaticResource ConsoleCaptionStyle}"
+                               Margin="0,8,0,0" />
+                    <TextBlock Text="{Binding LastRunText}"
+                               Style="{StaticResource ConsoleMonoStyle}"
+                               Margin="0,3,0,0" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Margin="12,0,0,0">
+                    <TextBlock Text="原生资源与服务"
+                               Style="{StaticResource ConsoleCaptionStyle}" />
+                    <TextBlock Text="{Binding AssetText}"
+                               Style="{StaticResource ConsoleMonoStyle}"
+                               TextWrapping="Wrap"
+                               Margin="0,3,0,0" />
+                    <TextBlock Text="已加载模块"
+                               Style="{StaticResource ConsoleCaptionStyle}"
+                               Margin="0,8,0,0" />
+                    <TextBlock Text="{Binding LoadedModuleText}"
+                               Style="{StaticResource ConsoleMonoStyle}"
+                               TextWrapping="Wrap"
+                               Margin="0,3,0,0" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Honest scope note: the page never opens a real driver handle on its own -->
+        <Border Grid.Row="2"
+                Style="{StaticResource ConsoleSubPanelStyle}"
+                Padding="10"
+                Margin="0,0,0,8"
+                AutomationProperties.Name="诊断范围说明">
+            <StackPanel>
+                <TextBlock Text="本次检测不打开真实驱动句柄，也不会安装服务或改写注册表。真实打开句柄需要管理员权限，并会加载官方 WinDivert 驱动；该步骤由 relay 启动流程执行。"
+                           Style="{StaticResource ConsoleCaptionStyle}" />
+                <TextBlock Text="{Binding PrimaryFailureText}"
+                           TextWrapping="Wrap"
+                           FontSize="12"
+                           FontWeight="SemiBold"
+                           Foreground="{StaticResource ConsoleErrorBrush}"
+                           Margin="0,6,0,0"
+                           Visibility="{Binding HasFailure, Converter={StaticResource BoolToVisibility}}" />
+                <TextBlock Text="{Binding LastError}"
+                           TextWrapping="Wrap"
+                           FontSize="12"
+                           Foreground="{StaticResource ConsoleErrorBrush}"
+                           Margin="0,6,0,0"
+                           Visibility="{Binding HasError, Converter={StaticResource BoolToVisibility}}" />
+            </StackPanel>
+        </Border>
+
+        <!-- Checks table -->
+        <Border Grid.Row="3"
+                Style="{StaticResource ConsolePanelStyle}"
+                ClipToBounds="True">
+            <DataGrid x:Name="ChecksGrid"
+                      ItemsSource="{Binding Checks}"
+                      SelectionMode="Single"
+                      IsReadOnly="True"
+                      CanUserSortColumns="False"
+                      AutomationProperties.Name="诊断检查项"
+                      AutomationProperties.HelpText="每行对应一次只读检查；detail 与 remediation 在悬停提示中给出。">
+                <DataGrid.Columns>
+                    <DataGridTemplateColumn Header="状态" Width="72">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <Border Style="{StaticResource ConsoleStatusPillStyle}"
+                                        Background="{Binding StatusTone, Converter={StaticResource ToneSurface}}"
+                                        HorizontalAlignment="Left"
+                                        Padding="6,2">
+                                    <TextBlock Text="{Binding StatusText}"
+                                               FontFamily="{StaticResource ConsoleMonoFontFamily}"
+                                               FontSize="11"
+                                               FontWeight="SemiBold"
+                                               Foreground="{Binding StatusTone, Converter={StaticResource ToneBrush}}" />
+                                </Border>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+
+                    <DataGridTemplateColumn Header="阶段" Width="86">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding Stage}"
+                                           Style="{StaticResource ConsoleMonoCellStyle}" />
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+
+                    <DataGridTemplateColumn Header="code" Width="170">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding Code}"
+                                           Style="{StaticResource ConsoleMonoCellStyle}" />
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+
+                    <DataGridTemplateColumn Header="Win32" Width="150">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding Win32Text}"
+                                           Style="{StaticResource ConsoleMonoCellStyle}" />
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+
+                    <DataGridTemplateColumn Header="说明" Width="*">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <StackPanel Margin="0,4">
+                                    <TextBlock Text="{Binding Summary}"
+                                               Style="{StaticResource ConsoleBodyStyle}"
+                                               FontSize="12" />
+                                    <TextBlock Text="{Binding Detail}"
+                                               FontFamily="{StaticResource ConsoleMonoFontFamily}"
+                                               FontSize="11"
+                                               Foreground="{StaticResource ConsoleMutedTextBrush}"
+                                               TextWrapping="Wrap"
+                                               MaxHeight="60"
+                                               Margin="0,3,0,0"
+                                               Visibility="{Binding HasDetail, Converter={StaticResource BoolToVisibility}}" />
+                                    <TextBlock Text="{Binding Remediation}"
+                                               FontSize="12"
+                                               Foreground="{StaticResource ConsoleAccentTextBrush}"
+                                               TextWrapping="Wrap"
+                                               Margin="0,3,0,0"
+                                               Visibility="{Binding HasRemediation, Converter={StaticResource BoolToVisibility}}" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                </DataGrid.Columns>
+            </DataGrid>
+        </Border>
+
+        <DockPanel Grid.Row="4" Margin="0,6,0,0" LastChildFill="False">
+            <TextBlock Text="{Binding PassCountText}"
+                       Style="{StaticResource ConsoleCaptionStyle}"
+                       FontFamily="{StaticResource ConsoleMonoFontFamily}"
+                       DockPanel.Dock="Left"
+                       VerticalAlignment="Center" />
+            <TextBlock Text="F5 重新检测"
+                       Style="{StaticResource ConsoleCaptionStyle}"
+                       DockPanel.Dock="Right"
+                       VerticalAlignment="Center" />
+        </DockPanel>
+    </Grid>
+</UserControl>

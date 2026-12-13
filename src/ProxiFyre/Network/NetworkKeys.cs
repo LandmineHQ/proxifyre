@@ -5,19 +5,60 @@ namespace ProxiFyre;
 
 internal static class NetworkAddress
 {
+    /// <summary>
+    /// Collapses an address to the form the capture path produces, so a key built
+    /// from a socket table row compares equal to a key built from a captured
+    /// packet.
+    ///
+    /// Two conversions are needed. IPv4-mapped IPv6 (<c>::ffff:a.b.c.d</c>) becomes
+    /// IPv4, because the driver reports IPv4 flows that way. A scoped IPv6 address
+    /// loses its scope id, because the IP Helper table carries a scope id per row
+    /// while the wire packet has none; keeping it makes every link-local lookup
+    /// miss.
+    /// </summary>
     public static IPAddress Normalize(IPAddress address)
     {
+        if (address.AddressFamily == AddressFamily.InterNetwork)
+        {
+            return address;
+        }
+
         if (address.IsIPv4MappedToIPv6)
         {
             return address.MapToIPv4();
         }
 
-        if (address.AddressFamily == AddressFamily.InterNetworkV6 && address.ScopeId != 0)
+        if (address.ScopeId != 0)
         {
-            return new IPAddress(address.GetAddressBytes());
+            Span<byte> bytes = stackalloc byte[16];
+            return address.TryWriteBytes(bytes, out _) ? new IPAddress(bytes) : address;
         }
 
         return address;
+    }
+
+    /// <summary>
+    /// Normalizes <paramref name="address"/> and reports whether the result belongs
+    /// to <paramref name="expectedFamily"/>.
+    ///
+    /// A relay target's socket family is fixed when the socket is created, so an
+    /// address of the other family cannot be sent on it. Failing here keeps the
+    /// caller from silently relying on an implicit mapping that the packet builder
+    /// and the injector would disagree about.
+    /// </summary>
+    public static bool TryNormalizeForFamily(
+        IPAddress address,
+        AddressFamily expectedFamily,
+        out IPAddress normalized)
+    {
+        normalized = Normalize(address);
+        if (normalized.AddressFamily == expectedFamily)
+        {
+            return true;
+        }
+
+        normalized = IPAddress.None;
+        return false;
     }
 }
 
@@ -45,54 +86,54 @@ internal readonly record struct TcpSessionKey
     }
 }
 
+/// <summary>
+/// One local UDP endpoint: the address and port a socket is bound to.
+///
+/// <see cref="NetworkAddress.Normalize"/> is applied here rather than at the call
+/// sites because this key is matched against owner-table rows, which carry a scope
+/// id, and against captured packets, which do not.
+/// </summary>
 internal readonly record struct UdpEndpointKey
 {
     public UdpEndpointKey(IPAddress localAddress, ushort localPort)
     {
-        LocalAddress = localAddress.IsIPv4MappedToIPv6
-            ? localAddress.MapToIPv4()
-            : localAddress;
+        LocalAddress = NetworkAddress.Normalize(localAddress);
         LocalPort = localPort;
     }
 
     public IPAddress LocalAddress { get; }
 
     public ushort LocalPort { get; }
+
+    public override string ToString()
+    {
+        return $"{LocalAddress}:{LocalPort}";
+    }
 }
 
 internal readonly record struct UdpRelayKey
 {
     public UdpRelayKey(
-        IntPtr adapterHandle,
-        uint dot1q,
+        uint interfaceIndex,
+        uint subInterfaceIndex,
         IPAddress clientAddress,
         ushort clientPort,
         IPAddress remoteAddress,
         ushort remotePort,
-        uint subInterfaceIndex = 0,
-        uint compartmentId = 0,
-        ushort wireAddressFamily = 0,
-        uint processId = 0,
-        ulong flowId = 0)
+        uint processId = 0)
     {
-        AdapterHandle = adapterHandle;
-        Dot1q = dot1q;
+        InterfaceIndex = interfaceIndex;
+        SubInterfaceIndex = subInterfaceIndex;
         ClientAddress = NetworkAddress.Normalize(clientAddress);
         ClientPort = clientPort;
         RemoteAddress = NetworkAddress.Normalize(remoteAddress);
         RemotePort = remotePort;
-        SubInterfaceIndex = subInterfaceIndex;
-        CompartmentId = compartmentId;
-        WireAddressFamily = wireAddressFamily != 0
-            ? wireAddressFamily
-            : (ushort)(ClientAddress.AddressFamily == AddressFamily.InterNetwork ? 2 : 23);
         ProcessId = processId;
-        FlowId = flowId;
     }
 
-    public IntPtr AdapterHandle { get; }
+    public uint InterfaceIndex { get; }
 
-    public uint Dot1q { get; }
+    public uint SubInterfaceIndex { get; }
 
     public IPAddress ClientAddress { get; }
 
@@ -102,78 +143,58 @@ internal readonly record struct UdpRelayKey
 
     public ushort RemotePort { get; }
 
-    public uint SubInterfaceIndex { get; }
-
-    public uint CompartmentId { get; }
-
-    public ushort WireAddressFamily { get; }
-
     public uint ProcessId { get; }
 
-    public ulong FlowId { get; }
-
+    public override string ToString()
+    {
+        return $"{ClientAddress}:{ClientPort} -> {RemoteAddress}:{RemotePort} if={InterfaceIndex}/{SubInterfaceIndex}";
+    }
 }
 
+/// <summary>
+/// One bound relay-side UDP socket: the client endpoint it serves on one captured
+/// interface. Two clients that share an address and port on different interfaces,
+/// or in different processes, get different sockets.
+/// </summary>
 internal readonly record struct UdpRelaySessionKey
 {
     public UdpRelaySessionKey(
-        IntPtr adapterHandle,
-        uint dot1q,
+        uint interfaceIndex,
+        uint subInterfaceIndex,
         IPAddress clientAddress,
         ushort clientPort,
-        uint subInterfaceIndex = 0,
-        uint compartmentId = 0,
-        ushort wireAddressFamily = 0,
-        uint processId = 0,
-        ulong flowId = 0)
+        uint processId = 0)
     {
-        AdapterHandle = adapterHandle;
-        Dot1q = dot1q;
+        InterfaceIndex = interfaceIndex;
+        SubInterfaceIndex = subInterfaceIndex;
         ClientAddress = NetworkAddress.Normalize(clientAddress);
         ClientPort = clientPort;
-        SubInterfaceIndex = subInterfaceIndex;
-        CompartmentId = compartmentId;
-        WireAddressFamily = wireAddressFamily != 0
-            ? wireAddressFamily
-            : (ushort)(ClientAddress.AddressFamily == AddressFamily.InterNetwork ? 2 : 23);
         ProcessId = processId;
-        FlowId = flowId;
     }
 
-    public IntPtr AdapterHandle { get; }
+    public uint InterfaceIndex { get; }
 
-    public uint Dot1q { get; }
+    public uint SubInterfaceIndex { get; }
 
     public IPAddress ClientAddress { get; }
 
     public ushort ClientPort { get; }
 
-    public uint SubInterfaceIndex { get; }
-
-    public uint CompartmentId { get; }
-
-    public ushort WireAddressFamily { get; }
-
     public uint ProcessId { get; }
-
-    public ulong FlowId { get; }
 
     public static UdpRelaySessionKey FromRelayKey(UdpRelayKey key)
     {
         return new UdpRelaySessionKey(
-            key.AdapterHandle,
-            key.Dot1q,
+            key.InterfaceIndex,
+            key.SubInterfaceIndex,
             key.ClientAddress,
             key.ClientPort,
-            key.SubInterfaceIndex,
-            key.CompartmentId,
-            key.WireAddressFamily,
             key.ProcessId);
     }
 
     public override string ToString()
     {
-        return $"{ClientAddress}:{ClientPort} adapter=0x{AdapterHandle.ToInt64():X}";
+        return $"{ClientAddress}:{ClientPort} if={InterfaceIndex}/{SubInterfaceIndex}";
     }
 }
 
@@ -190,25 +211,35 @@ internal readonly record struct TcpClientKey
     public ushort ClientPort { get; }
 }
 
+/// <summary>
+/// Identifies one relayed TCP connection.
+///
+/// The interface pair is part of the identity: the same client 5-tuple can appear
+/// on two adapters at once (a VPN and the physical link, or two VLANs on one NIC),
+/// and a key that ignored the interface would let one connection's segments be
+/// accepted as the other's.
+/// </summary>
 internal readonly record struct TcpRelayKey
 {
     public TcpRelayKey(
-        IntPtr adapterHandle,
-        uint dot1q,
+        uint interfaceIndex,
+        uint subInterfaceIndex,
         IPAddress clientAddress,
         IPAddress remoteAddress,
         ushort clientPort,
-        ushort remotePort,
-        uint subInterfaceIndex = 0)
+        ushort remotePort)
     {
-        AdapterHandle = adapterHandle;
-        Dot1q = dot1q;
+        InterfaceIndex = interfaceIndex;
+        SubInterfaceIndex = subInterfaceIndex;
         ClientAddress = NetworkAddress.Normalize(clientAddress);
         RemoteAddress = NetworkAddress.Normalize(remoteAddress);
         ClientPort = clientPort;
         RemotePort = remotePort;
-        SubInterfaceIndex = subInterfaceIndex;
     }
+
+    public uint InterfaceIndex { get; }
+
+    public uint SubInterfaceIndex { get; }
 
     public IPAddress ClientAddress { get; }
 
@@ -218,49 +249,41 @@ internal readonly record struct TcpRelayKey
 
     public ushort RemotePort { get; }
 
-    public IntPtr AdapterHandle { get; }
-
-    public uint Dot1q { get; }
-
-    public uint SubInterfaceIndex { get; }
-
     public override string ToString()
     {
-        return $"{ClientAddress}:{ClientPort} -> {RemoteAddress}:{RemotePort}";
+        return $"{ClientAddress}:{ClientPort} -> {RemoteAddress}:{RemotePort} if={InterfaceIndex}/{SubInterfaceIndex}";
     }
 }
 
+/// <summary>
+/// A flow the relay itself owns. Used to keep the relay's own outbound packets
+/// from being captured, attributed and relayed again.
+/// </summary>
 internal readonly record struct RelayOutboundFlow
 {
     public RelayOutboundFlow(
-        IntPtr adapterHandle,
+        uint interfaceIndex,
+        uint subInterfaceIndex,
         byte protocol,
         IPAddress localAddress,
         IPAddress remoteAddress,
         ushort localPort,
         ushort remotePort,
-        uint dot1q = 0,
-        uint subInterfaceIndex = 0,
-        uint compartmentId = 0,
-        ushort wireAddressFamily = 0,
-        uint processId = 0,
-        ulong flowId = 0)
+        uint processId = 0)
     {
-        AdapterHandle = adapterHandle;
+        InterfaceIndex = interfaceIndex;
+        SubInterfaceIndex = subInterfaceIndex;
         Protocol = protocol;
         LocalAddress = NetworkAddress.Normalize(localAddress);
         RemoteAddress = NetworkAddress.Normalize(remoteAddress);
         LocalPort = localPort;
         RemotePort = remotePort;
-        Dot1q = dot1q;
-        SubInterfaceIndex = subInterfaceIndex;
-        CompartmentId = compartmentId;
-        WireAddressFamily = wireAddressFamily;
         ProcessId = processId;
-        FlowId = flowId;
     }
 
-    public IntPtr AdapterHandle { get; }
+    public uint InterfaceIndex { get; }
+
+    public uint SubInterfaceIndex { get; }
 
     public byte Protocol { get; }
 
@@ -272,27 +295,26 @@ internal readonly record struct RelayOutboundFlow
 
     public ushort RemotePort { get; }
 
-    public uint Dot1q { get; }
-
-    public uint SubInterfaceIndex { get; }
-
-    public uint CompartmentId { get; }
-
-    public ushort WireAddressFamily { get; }
-
     public uint ProcessId { get; }
-
-    public ulong FlowId { get; }
 
     public override string ToString()
     {
         var protocol = Protocol == PacketView.ProtocolTcp
             ? "TCP"
             : Protocol == PacketView.ProtocolUdp ? "UDP" : Protocol.ToString();
-        return $"{protocol} local={LocalAddress}:{LocalPort} -> {RemoteAddress}:{RemotePort} adapter=0x{AdapterHandle.ToInt64():X}";
+        return $"{protocol} local={LocalAddress}:{LocalPort} -> {RemoteAddress}:{RemotePort} " +
+            $"if={InterfaceIndex}/{SubInterfaceIndex}";
     }
 }
 
+/// <summary>
+/// Everything the relay needs to open a remote socket for one captured packet.
+///
+/// <see cref="RequireInterfacePinning"/> is true for every real capture path: a
+/// UDP or TCP flow must leave through the adapter it was captured on, never
+/// through whatever the default route happens to be. Only loopback self tests,
+/// which have no meaningful interface index, set it to false.
+/// </summary>
 internal sealed record DirectRelayTarget(
     IPAddress RemoteAddress,
     ushort RemotePort,
@@ -303,17 +325,11 @@ internal sealed record DirectRelayTarget(
     string MatchedPattern = "",
     IPAddress? ClientAddress = null,
     ushort ClientPort = 0,
-    IntPtr AdapterHandle = default,
-    byte[]? LinkHeader = null,
-    byte[]? InboundEthernetSource = null,
-    byte[]? InboundEthernetDestination = null,
     int AdapterMtu = 1500,
-    uint Dot1q = 0,
     int InterfaceIndex = 0,
-    uint CompartmentId = 0,
     uint SubInterfaceIndex = 0,
-    ushort WireAddressFamily = 0,
-    long ProcessStartTimeUtcTicks = 0)
+    long ProcessStartTimeUtcTicks = 0,
+    bool RequireInterfacePinning = true)
 {
     public string AppLabel => ProcessId > 0
         ? $"{ProcessName} pid={ProcessId} pattern={MatchedPattern}"

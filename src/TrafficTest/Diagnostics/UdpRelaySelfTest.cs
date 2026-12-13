@@ -6,10 +6,41 @@ namespace TrafficTest;
 
 internal static class UdpRelaySelfTest
 {
+    /// <summary>
+    /// Exit code returned when the host machine cannot deliver loopback UDP even
+    /// without the relay. The relay behaviour is then not exercised at all, so the
+    /// run must not report success.
+    /// </summary>
+    internal const int EnvironmentBlockedExitCode = 2;
+
     public static async Task<int> RunAsync()
     {
+        if (!TryPreflightLoopback(out var preflightDetail))
+        {
+            Console.Error.WriteLine(
+                "BLOCKED: local UDP loopback delivery is unavailable before the relay is started.");
+            Console.Error.WriteLine($"        preflight: {preflightDetail}");
+            Console.Error.WriteLine(
+                "        A successful Socket.SendTo only means the kernel accepted the datagram; it does not");
+            Console.Error.WriteLine(
+                "        prove delivery to a local receiving socket. Another packet-capture, WFP or NDIS filter");
+            Console.Error.WriteLine(
+                "        component on this machine can consume loopback UDP before it reaches the socket queue.");
+            var service = WinDivertServiceDiagnostics.Inspect();
+            Console.Error.WriteLine($"        windivert service: {service.Summary}");
+            Console.Error.WriteLine(
+                $"        windivert image: {WinDivertServiceDiagnostics.DescribePathProblem(service.ImagePath)}");
+            Console.Error.WriteLine(
+                "        This preflight does not open WinDivert and does not change any service or driver.");
+            Console.Error.WriteLine(
+                "        The UDP relay itself was not exercised; rerun this test on a host without that interference.");
+            return EnvironmentBlockedExitCode;
+        }
+
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        using var relay = new UdpDirectRelay(log: _ => { });
+        var relayLog = new List<string>();
+        using var registry = new ConnectionRegistry();
+        using var relay = new UdpDirectRelay(log: relayLog.Add, connectionRegistry: registry);
         using var remoteA = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         using var remoteB = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         using var remoteC = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
@@ -50,15 +81,15 @@ internal static class UdpRelaySelfTest
             var remoteEndPointB = (IPEndPoint)remoteB.LocalEndPoint!;
             var clientEndPoint = new IPEndPoint(IPAddress.Loopback, 40234);
             var keyA = new UdpRelayKey(
-                IntPtr.Zero,
-                0,
+                interfaceIndex: 0,
+                subInterfaceIndex: 0,
                 clientEndPoint.Address,
                 (ushort)clientEndPoint.Port,
                 remoteEndPointA.Address,
                 (ushort)remoteEndPointA.Port);
             var keyB = new UdpRelayKey(
-                IntPtr.Zero,
-                0,
+                interfaceIndex: 0,
+                subInterfaceIndex: 0,
                 clientEndPoint.Address,
                 (ushort)clientEndPoint.Port,
                 remoteEndPointB.Address,
@@ -69,13 +100,7 @@ internal static class UdpRelaySelfTest
                 DateTimeOffset.UtcNow,
                 ClientAddress: clientEndPoint.Address,
                 ClientPort: (ushort)clientEndPoint.Port,
-                AdapterHandle: IntPtr.Zero,
-                LinkHeader: new byte[]
-                {
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x08, 0x00
-                });
+                RequireInterfacePinning: false);
             var targetB = targetA with
             {
                 RemoteAddress = remoteEndPointB.Address,
@@ -119,6 +144,32 @@ internal static class UdpRelaySelfTest
             Assert(injectedSource.Port == remoteEndPointB.Port, "UDP relay did not preserve the actual response source endpoint.");
             Assert(injectedPayload.SequenceEqual(replyPayload), "UDP response payload mismatch.");
 
+            // The relay owns one external socket per client endpoint, and its own
+            // outbound datagrams must be recognized as such: without that the router
+            // would try to attribute the relay's traffic to an application rule.
+            Assert(
+                relay.IsRelayOutboundLocalEndpoint(
+                    requestA.RemoteEndPoint.Address,
+                    (ushort)requestA.RemoteEndPoint.Port),
+                "The relay did not report its own external UDP endpoint.");
+
+            // The reply came from remoteB, so the telemetry owner is keyB. The upload
+            // counter is recorded on the relay's send thread, hence the bounded wait.
+            var flowKeyB = UdpDirectRelay.CreateConnectionFlowKey(keyB);
+            await WaitUntilAsync(
+                () => registry.TryGetId(flowKeyB, out var idB)
+                    && registry.TryGetSnapshot(idB, out var snapshotB)
+                    && snapshotB.UploadPackets >= 1
+                    && snapshotB.DownloadPackets >= 1,
+                TimeSpan.FromSeconds(1),
+                timeout.Token).ConfigureAwait(false);
+            Assert(
+                registry.TryGetId(flowKeyB, out var telemetryIdB)
+                && registry.TryGetSnapshot(telemetryIdB, out var telemetrySnapshotB)
+                && telemetrySnapshotB.UploadPackets >= 1
+                && telemetrySnapshotB.DownloadPackets >= 1,
+                "The UDP relay socket did not report its traffic to the connection registry.");
+
             var alternateReply = "reply-from-alternate-port"u8.ToArray();
             await remoteAlternate.SendToAsync(
                 alternateReply,
@@ -159,12 +210,12 @@ internal static class UdpRelaySelfTest
             var unavailableTarget = targetA with
             {
                 ClientPort = 40235,
-                AdapterHandle = new IntPtr(1),
-                InterfaceIndex = 0
+                InterfaceIndex = 0,
+                RequireInterfacePinning = true
             };
             var unavailableKey = new UdpRelayKey(
-                unavailableTarget.AdapterHandle,
-                0,
+                interfaceIndex: 0,
+                subInterfaceIndex: 0,
                 unavailableTarget.ClientAddress!,
                 unavailableTarget.ClientPort,
                 unavailableTarget.RemoteAddress,
@@ -187,14 +238,184 @@ internal static class UdpRelaySelfTest
             Assert(
                 !relay.TryGetTarget(keyA, out _) && !relay.TryGetTarget(keyB, out _),
                 "UDP relay did not evict existing flows after a configuration reload.");
+            Assert(
+                !relay.IsRelayOutboundLocalEndpoint(
+                    requestA.RemoteEndPoint.Address,
+                    (ushort)requestA.RemoteEndPoint.Port),
+                "The relay kept reporting an evicted external UDP endpoint after configuration reload.");
 
-            Console.WriteLine("PASS: UDP relay preserves client flow and external ports, accepts open-policy remote endpoints, fails closed without an interface index, and honors configuration reloads.");
+            await TestIpv6UdpRelayAsync(timeout.Token).ConfigureAwait(false);
+
+            Console.WriteLine("PASS: UDP relay preserves client flow and external ports, accepts open-policy remote endpoints, fails closed without an interface index, honors configuration reloads, reports its own external endpoints, records telemetry, and relays IPv6.");
             return 0;
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"FAIL: {ex}");
+            if (relayLog.Count == 0)
+            {
+                Console.Error.WriteLine("relay log: (no lines recorded)");
+            }
+            else
+            {
+                Console.Error.WriteLine($"relay log ({relayLog.Count} line(s)):");
+                foreach (var line in relayLog)
+                {
+                    Console.Error.WriteLine($"  {line}");
+                }
+            }
+
             return 1;
+        }
+    }
+
+    /// <summary>
+    /// Proves that this machine can deliver a loopback UDP datagram between two
+    /// ordinary sockets, using neither the relay nor WinDivert. Without this the
+    /// relay test cannot tell an environment-wide drop from a relay defect.
+    /// </summary>
+    internal static bool TryPreflightLoopback(out string detail)
+    {
+        try
+        {
+            using var receiver = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            receiver.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            var target = (IPEndPoint)receiver.LocalEndPoint!;
+
+            using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            sender.Bind(new IPEndPoint(IPAddress.Any, 0));
+            var payload = "udp-preflight"u8.ToArray();
+            var sent = sender.SendTo(payload, SocketFlags.None, target);
+
+            var deadline = Environment.TickCount64 + 1500;
+            var available = 0;
+            while (Environment.TickCount64 < deadline)
+            {
+                if (receiver.Poll(50_000, SelectMode.SelectRead))
+                {
+                    available = receiver.Available;
+                    break;
+                }
+            }
+
+            detail = $"sent={sent} target={target} senderLocal={sender.LocalEndPoint} available={available}";
+            return sent == payload.Length && available >= sent;
+        }
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+        {
+            detail = $"{ex.GetType().Name}: {ex.Message}";
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Polls <paramref name="condition"/> until it holds or the window elapses. Used
+    /// for counters that a relay-owned thread updates just after the datagram is
+    /// sent, so a single read can legitimately precede the accounting.
+    /// </summary>
+    private static async Task WaitUntilAsync(
+        Func<bool> condition,
+        TimeSpan window,
+        CancellationToken cancellationToken)
+    {
+        var deadline = DateTimeOffset.UtcNow + window;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (condition())
+            {
+                return;
+            }
+
+            await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Runs one request/response round trip over IPv6 loopback. This is the only
+    /// driver-free coverage of the IPv6 UDP socket path: a non-dual-mode socket, the
+    /// 40-byte IP header, and an IPv6 response endpoint all differ from the IPv4 case
+    /// the rest of this test exercises.
+    /// </summary>
+    private static async Task TestIpv6UdpRelayAsync(CancellationToken cancellationToken)
+    {
+        Socket remoteV6;
+        try
+        {
+            remoteV6 = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
+            remoteV6.Bind(new IPEndPoint(IPAddress.IPv6Loopback, 0));
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode
+            is SocketError.AddressFamilyNotSupported or SocketError.AddressNotAvailable)
+        {
+            Console.WriteLine($"SKIP: IPv6 UDP loopback is unavailable ({ex.SocketErrorCode}).");
+            return;
+        }
+
+        using (remoteV6)
+        {
+            var relayLog = new List<string>();
+            using var relay = new UdpDirectRelay(log: relayLog.Add);
+            var injectedSource = new TaskCompletionSource<IPEndPoint>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var injectedPayload = new TaskCompletionSource<byte[]>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            relay.SetResponseInjector((_, remoteEndPoint, payload) =>
+            {
+                injectedSource.TrySetResult(remoteEndPoint);
+                injectedPayload.TrySetResult(payload.ToArray());
+                return true;
+            });
+            relay.SetOutboundBypass(_ => { }, _ => { });
+            relay.Start(cancellationToken);
+
+            var remoteEndPoint = (IPEndPoint)remoteV6.LocalEndPoint!;
+            var clientEndPoint = new IPEndPoint(IPAddress.IPv6Loopback, 40236);
+            var key = new UdpRelayKey(
+                interfaceIndex: 0,
+                subInterfaceIndex: 0,
+                clientEndPoint.Address,
+                (ushort)clientEndPoint.Port,
+                remoteEndPoint.Address,
+                (ushort)remoteEndPoint.Port);
+            var target = new DirectRelayTarget(
+                remoteEndPoint.Address,
+                (ushort)remoteEndPoint.Port,
+                DateTimeOffset.UtcNow,
+                ClientAddress: clientEndPoint.Address,
+                ClientPort: (ushort)clientEndPoint.Port,
+                RequireInterfacePinning: false);
+
+            var requestPayload = "ipv6-request"u8.ToArray();
+            await relay.SendToRemoteAsync(
+                key,
+                target,
+                requestPayload,
+                remoteEndPoint.Address,
+                (ushort)remoteEndPoint.Port).ConfigureAwait(false);
+            var request = await ReceiveAsync(remoteV6, cancellationToken).ConfigureAwait(false);
+            Assert(
+                request.Payload.AsSpan().SequenceEqual(requestPayload),
+                "The IPv6 UDP request payload mismatch.");
+
+            var replyPayload = "ipv6-reply"u8.ToArray();
+            await remoteV6.SendToAsync(
+                replyPayload,
+                SocketFlags.None,
+                request.RemoteEndPoint,
+                cancellationToken).ConfigureAwait(false);
+            var responseSource = await injectedSource.Task
+                .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken)
+                .ConfigureAwait(false);
+            var responsePayload = await injectedPayload.Task
+                .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken)
+                .ConfigureAwait(false);
+            Assert(
+                responseSource.Equals(remoteEndPoint) && responseSource.AddressFamily == AddressFamily.InterNetworkV6,
+                $"The IPv6 UDP response source was {responseSource} instead of {remoteEndPoint}.");
+            Assert(
+                responsePayload.SequenceEqual(replyPayload),
+                "The IPv6 UDP response payload mismatch.");
         }
     }
 
@@ -203,7 +424,12 @@ internal static class UdpRelaySelfTest
         CancellationToken cancellationToken)
     {
         var buffer = new byte[128];
-        EndPoint source = new IPEndPoint(IPAddress.Any, 0);
+        // ReceiveFromAsync requires the source template to match the socket family;
+        // an IPv4 wildcard endpoint makes the call fail with AddressFamilyNotSupported
+        // on an IPv6 socket.
+        EndPoint source = new IPEndPoint(
+            socket.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any,
+            0);
         var result = await socket.ReceiveFromAsync(
             buffer,
             SocketFlags.None,

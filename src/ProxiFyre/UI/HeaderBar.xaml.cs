@@ -13,14 +13,6 @@ public partial class HeaderBar : UserControl
 
     public event EventHandler? OpenSourceRequested;
 
-    public event EventHandler? StartStopRequested;
-
-    public bool StartStopEnabled
-    {
-        get => StartStopButton.IsEnabled;
-        set => StartStopButton.IsEnabled = value;
-    }
-
     public void SetVersionChecking(string localVersion)
     {
         LocalVersionText.Text = localVersion;
@@ -40,25 +32,23 @@ public partial class HeaderBar : UserControl
         RemoteVersionText.Foreground = BrushFromHex("#C73535");
     }
 
+    /// <summary>
+    /// Presentation only. The relay state machine lives in
+    /// <see cref="RelayControlViewModel"/> on the overview page; this badge
+    /// mirrors the last confirmed module state and must never drive a
+    /// transition by itself.
+    /// </summary>
     public void SetRunning(bool running)
     {
         StatusText.Text = running ? "模组运行中" : "未运行";
         StatusText.Foreground = BrushFromHex(running ? "#067647" : "#475467");
         StatusDot.Fill = BrushFromHex(running ? "#17B26A" : "#98A2B3");
         StatusBadge.Background = BrushFromHex(running ? "#ECFDF3" : "#EEF2F7");
-        StartStopButton.Background = BrushFromHex(running ? "#C73535" : "#16803C");
-        StartStopButtonText.Text = running ? "停止转发" : "载入模组";
-        StartStopIcon.Data = Geometry.Parse(running ? "M 2 1 H 6 V 13 H 2 Z M 9 1 H 13 V 13 H 9 Z" : "M 2 1 L 13 7 L 2 13 Z");
     }
 
     private void SourceButton_Click(object sender, RoutedEventArgs e)
     {
         OpenSourceRequested?.Invoke(this, EventArgs.Empty);
-    }
-
-    private void StartStopButton_Click(object sender, RoutedEventArgs e)
-    {
-        StartStopRequested?.Invoke(this, EventArgs.Empty);
     }
 
     private static SolidColorBrush BrushFromHex(string value)

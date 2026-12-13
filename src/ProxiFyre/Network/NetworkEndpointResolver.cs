@@ -13,10 +13,21 @@ internal static class NetworkEndpointResolver
             return null;
         }
 
-        var address = AddScopeIfNeeded(
-            NetworkAddress.Normalize(target.ClientAddress),
-            target.ClientAddress,
-            target.InterfaceIndex);
+        // The bind address must share the remote address's family: a socket created
+        // for one family cannot bind the other, and mapping across families here
+        // would produce a local endpoint that no captured packet could belong to.
+        // The remote address is normalized first so a mapped IPv4 form is compared as
+        // IPv4, which is the family the relay socket will actually use.
+        var remoteFamily = NetworkAddress.Normalize(target.RemoteAddress).AddressFamily;
+        if (!NetworkAddress.TryNormalizeForFamily(
+                target.ClientAddress,
+                remoteFamily,
+                out var clientAddress))
+        {
+            return null;
+        }
+
+        var address = AddScopeIfNeeded(clientAddress, target.ClientAddress, target.InterfaceIndex);
         if (IPAddress.IsLoopback(address) || address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any))
         {
             return null;
@@ -75,8 +86,14 @@ internal static class NetworkEndpointResolver
         var scopeId = interfaceIndex > 0
             ? interfaceIndex
             : FindScopeId(scopeSource) ?? FindScopeId(address);
-        return scopeId is > 0
-            ? new IPAddress(address.GetAddressBytes(), scopeId.Value)
+        if (scopeId is not > 0)
+        {
+            return address;
+        }
+
+        Span<byte> bytes = stackalloc byte[16];
+        return address.TryWriteBytes(bytes, out _)
+            ? new IPAddress(bytes, scopeId.Value)
             : address;
     }
 
@@ -98,6 +115,9 @@ internal static class NetworkEndpointResolver
         }
 
         var addressBytes = address.GetAddressBytes();
+        // One buffer outside both loops: a stackalloc inside a candidate loop is
+        // unbounded in principle, and the interface count is not bounded by code.
+        Span<byte> candidate = stackalloc byte[16];
         foreach (var networkInterface in NetworkInterface.GetAllNetworkInterfaces())
         {
             if (networkInterface.OperationalStatus != OperationalStatus.Up)
@@ -113,7 +133,8 @@ internal static class NetworkEndpointResolver
                     continue;
                 }
 
-                if (!unicast.Address.GetAddressBytes().SequenceEqual(addressBytes))
+                if (!unicast.Address.TryWriteBytes(candidate, out _)
+                    || !candidate.SequenceEqual(addressBytes))
                 {
                     continue;
                 }

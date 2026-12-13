@@ -1,0 +1,426 @@
+<UserControl x:Class="ProxiFyre.ConnectionsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:ProxiFyre"
+             Background="Transparent">
+    <UserControl.Resources>
+        <local:ToneBrushConverter x:Key="ToneBrush" />
+        <local:ToneSurfaceBrushConverter x:Key="ToneSurface" />
+    </UserControl.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Title -->
+        <Grid Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="连接" Style="{StaticResource ConsolePageTitleStyle}" />
+                <TextBlock Text="{Binding SummaryText}"
+                           Style="{StaticResource ConsoleCaptionStyle}"
+                           Margin="0,2,0,0" />
+            </StackPanel>
+            <StackPanel Grid.Column="1"
+                        Orientation="Horizontal"
+                        VerticalAlignment="Center">
+                <Border Style="{StaticResource ConsoleStatusPillStyle}"
+                        Background="{StaticResource ConsoleSubPanelBrush}"
+                        Margin="0,0,6,0">
+                    <TextBlock Text="{Binding EpochText}"
+                               FontFamily="{StaticResource ConsoleMonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{StaticResource ConsoleMutedTextBrush}" />
+                </Border>
+                <Border Style="{StaticResource ConsoleStatusPillStyle}"
+                        Background="{Binding IsStale, Converter={StaticResource ToneSurface}}">
+                    <TextBlock Text="{Binding PauseLabel}"
+                               FontSize="11"
+                               Foreground="{Binding IsStale, Converter={StaticResource ToneBrush}}" />
+                </Border>
+            </StackPanel>
+        </Grid>
+
+        <!-- Filters -->
+        <Border Grid.Row="1"
+                Style="{StaticResource ConsoleSubPanelStyle}"
+                Padding="8"
+                Margin="0,0,0,6">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <ToggleButton Grid.Column="0"
+                              Style="{StaticResource ConsoleFilterToggleStyle}"
+                              Content="全部"
+                              IsChecked="{Binding IsFilterAll, Mode=TwoWay}"
+                              AutomationProperties.Name="显示全部连接" />
+                <ToggleButton Grid.Column="1"
+                              Style="{StaticResource ConsoleFilterToggleStyle}"
+                              Content="已中继"
+                              IsChecked="{Binding IsFilterRelayed, Mode=TwoWay}"
+                              AutomationProperties.Name="仅显示已中继连接" />
+                <ToggleButton Grid.Column="2"
+                              Style="{StaticResource ConsoleFilterToggleStyle}"
+                              Content="直接放行"
+                              IsChecked="{Binding IsFilterPassed, Mode=TwoWay}"
+                              AutomationProperties.Name="仅显示直接放行的连接" />
+                <ToggleButton Grid.Column="3"
+                              Style="{StaticResource ConsoleFilterToggleStyle}"
+                              Content="TCP"
+                              IsChecked="{Binding IsFilterTcp, Mode=TwoWay}"
+                              AutomationProperties.Name="仅显示 TCP 连接" />
+                <ToggleButton Grid.Column="4"
+                              Style="{StaticResource ConsoleFilterToggleStyle}"
+                              Content="UDP"
+                              IsChecked="{Binding IsFilterUdp, Mode=TwoWay}"
+                              AutomationProperties.Name="仅显示 UDP 会话" />
+                <ToggleButton Grid.Column="5"
+                              Style="{StaticResource ConsoleFilterToggleStyle}"
+                              Content="仅进行中"
+                              IsChecked="{Binding IsFilterLive, Mode=TwoWay}"
+                              AutomationProperties.Name="仅显示进行中的连接" />
+
+                <TextBox x:Name="SearchBox"
+                         Grid.Column="6"
+                         Margin="6,0,0,0"
+                         Text="{Binding SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                         AutomationProperties.Name="连接搜索"
+                         ToolTip="按进程名、PID、端点或匹配规则搜索。Ctrl+F 聚焦。" />
+
+                <ToggleButton Grid.Column="7"
+                              Style="{StaticResource ConsoleSwitchStyle}"
+                              Margin="8,0,0,0"
+                              IsChecked="{Binding IsPaused, Mode=TwoWay}"
+                              VerticalAlignment="Center"
+                              AutomationProperties.Name="暂停表格刷新"
+                              ToolTip="暂停只冻结表格视图；存储仍在接收遥测，恢复后立即显示最新状态。" />
+                <TextBlock Grid.Column="8"
+                           Text="暂停"
+                           Style="{StaticResource ConsoleCaptionStyle}"
+                           VerticalAlignment="Center"
+                           Margin="6,0,0,0" />
+                <Button Grid.Column="9"
+                        Style="{StaticResource ConsoleButtonStyle}"
+                        Content="清理已关闭"
+                        Margin="8,0,0,0"
+                        Click="ClearClosedButton_Click"
+                        IsEnabled="{Binding CanClearClosed}"
+                        AutomationProperties.Name="清理已关闭连接"
+                        ToolTip="只从当前视图移除已关闭行；relay 下一次全量批次仍会报告权威集合。" />
+            </Grid>
+        </Border>
+
+        <!-- Stale banner: only shown when telemetry actually stopped arriving -->
+        <Border Grid.Row="2"
+                Style="{StaticResource ConsoleSubPanelStyle}"
+                Background="{StaticResource ConsoleWarningSurfaceBrush}"
+                BorderBrush="#FDE68A"
+                Padding="8,5"
+                Margin="0,0,0,6"
+                Visibility="{Binding IsStale, Converter={StaticResource BoolToVisibility}}"
+                AutomationProperties.Name="遥测过期提示">
+            <TextBlock Text="{Binding StaleBannerText}"
+                       FontSize="12"
+                       Foreground="{StaticResource ConsoleWarningBrush}"
+                       TextWrapping="Wrap" />
+        </Border>
+
+        <!-- Table + detail -->
+        <Grid Grid.Row="3">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" MinWidth="380" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="320" MinWidth="240" MaxWidth="440" />
+            </Grid.ColumnDefinitions>
+
+            <Border Style="{StaticResource ConsolePanelStyle}" ClipToBounds="True">
+                <Grid>
+                    <DataGrid x:Name="ConnectionsGrid"
+                              ItemsSource="{Binding View}"
+                              SelectedItem="{Binding SelectedRow, Mode=TwoWay}"
+                              SelectionMode="Single"
+                              IsReadOnly="True"
+                              CanUserSortColumns="True"
+                              CanUserReorderColumns="True"
+                              AutomationProperties.Name="连接列表"
+                              AutomationProperties.HelpText="只读表格，可按列排序；选中一行查看右侧详情。"
+                              PreviewKeyDown="ConnectionsGrid_PreviewKeyDown">
+                        <DataGrid.Columns>
+                            <DataGridTemplateColumn Header="状态" Width="118" SortMemberPath="IsTerminal">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Ellipse Width="8"
+                                                     Height="8"
+                                                     VerticalAlignment="Center"
+                                                     Margin="0,0,6,0"
+                                                     Fill="{Binding StateTone, Converter={StaticResource ToneBrush}}" />
+                                            <TextBlock Text="{Binding StateText}"
+                                                       FontSize="12"
+                                                       Foreground="{Binding StateTone, Converter={StaticResource ToneBrush}}"
+                                                       VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+
+                            <DataGridTemplateColumn Header="方向/处置" Width="150" SortMemberPath="Disposition">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding DispositionShortText}"
+                                                   Style="{StaticResource ConsoleMonoCellStyle}"
+                                                   ToolTip="{Binding DispositionText}" />
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+
+                            <DataGridTemplateColumn Header="协议" Width="60" SortMemberPath="Transport">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding ProtocolText}"
+                                                   Style="{StaticResource ConsoleMonoCellStyle}" />
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+
+                            <DataGridTemplateColumn Header="进程" Width="160" SortMemberPath="Snapshot.ProcessName">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding ProcessText}"
+                                                   Style="{StaticResource ConsoleMonoCellStyle}"
+                                                   ToolTip="{Binding Snapshot.ProcessPath}" />
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+
+                            <DataGridTemplateColumn Header="客户端" Width="150" SortMemberPath="ClientEndpoint">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding ClientEndpoint}"
+                                                   Style="{StaticResource ConsoleMonoCellStyle}" />
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+
+                            <DataGridTemplateColumn Header="远端" Width="160" SortMemberPath="RemoteEndpoint">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding RemoteEndpointOrLastPeer}"
+                                                   Style="{StaticResource ConsoleMonoCellStyle}" />
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+
+                            <DataGridTemplateColumn Header="接口" Width="80" SortMemberPath="Snapshot.InterfaceIndex">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding InterfaceText}"
+                                                   Style="{StaticResource ConsoleMonoCellStyle}" />
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+
+                            <DataGridTemplateColumn Header="上行/下行" Width="150" SortMemberPath="Snapshot.UploadBytes">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding TransferText}"
+                                                   Style="{StaticResource ConsoleMonoCellStyle}" />
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+
+                            <DataGridTemplateColumn Header="最后活动" Width="86" SortMemberPath="LastActivityText">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding LastActivityText}"
+                                                   Style="{StaticResource ConsoleMonoCellStyle}" />
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+
+                            <DataGridTemplateColumn Header="关闭原因" Width="170" SortMemberPath="CloseReasonText">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding CloseReasonText}"
+                                                   Style="{StaticResource ConsoleMonoCellStyle}" />
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                        </DataGrid.Columns>
+                    </DataGrid>
+
+                    <!-- Real empty state: nothing is shown until telemetry arrives. -->
+                    <Border Background="{StaticResource ConsolePanelBrush}"
+                            Visibility="{Binding IsEmpty, Converter={StaticResource BoolToVisibility}}">
+                        <StackPanel HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    MaxWidth="380">
+                            <TextBlock Text="尚无连接记录"
+                                       Style="{StaticResource ConsoleSectionTitleStyle}"
+                                       HorizontalAlignment="Center" />
+                            <TextBlock Text="连接页只显示 relay 实际报告的连接。启动转发并命中应用规则后，这里才会出现行。"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       TextAlignment="Center"
+                                       Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </Border>
+
+            <GridSplitter Grid.Column="1"
+                          Width="6"
+                          HorizontalAlignment="Stretch"
+                          VerticalAlignment="Stretch"
+                          ResizeBehavior="PreviousAndNext"
+                          AutomationProperties.Name="调整详情侧栏宽度" />
+
+            <!-- Detail sidebar -->
+            <Border Grid.Column="2"
+                    Style="{StaticResource ConsolePanelStyle}"
+                    Padding="12"
+                    Margin="4,0,0,0">
+                <ScrollViewer VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel>
+                        <TextBlock Text="{Binding SelectionTitle}"
+                                   Style="{StaticResource ConsoleSectionTitleStyle}" />
+                        <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                            <Border Style="{StaticResource ConsoleStatusPillStyle}"
+                                    Background="{Binding SelectionStateTone, Converter={StaticResource ToneSurface}}">
+                                <TextBlock Text="{Binding SelectionStateText}"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="{Binding SelectionStateTone, Converter={StaticResource ToneBrush}}" />
+                            </Border>
+                        </StackPanel>
+
+                        <Border Style="{StaticResource ConsoleSubPanelStyle}"
+                                Padding="12"
+                                Margin="0,10,0,0"
+                                Visibility="{Binding HasSelection, Converter={StaticResource BoolToVisibilityInverted}}">
+                            <TextBlock Text="未选择连接。选中表格中的一行以查看完整端点、进程和统计口径。"
+                                       Style="{StaticResource ConsoleCaptionStyle}" />
+                        </Border>
+
+                        <StackPanel Visibility="{Binding HasSelection, Converter={StaticResource BoolToVisibility}}">
+                            <TextBlock Text="处置"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       Margin="0,12,0,2" />
+                            <TextBlock Text="{Binding SelectionDispositionText}"
+                                       Style="{StaticResource ConsoleBodyStyle}"
+                                       FontSize="12" />
+
+                            <TextBlock Text="端点"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       Margin="0,12,0,2" />
+                            <TextBlock Text="{Binding SelectionEndpointText}"
+                                       Style="{StaticResource ConsoleMonoStyle}"
+                                       TextWrapping="Wrap" />
+
+                            <TextBlock Text="进程"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       Margin="0,12,0,2" />
+                            <TextBlock Text="{Binding SelectionProcessText}"
+                                       Style="{StaticResource ConsoleMonoStyle}"
+                                       TextWrapping="Wrap" />
+
+                            <TextBlock Text="匹配规则"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       Margin="0,12,0,2" />
+                            <TextBlock Text="{Binding SelectionMatchedPatternText}"
+                                       Style="{StaticResource ConsoleMonoStyle}"
+                                       TextWrapping="Wrap" />
+
+                            <TextBlock Text="接口"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       Margin="0,12,0,2" />
+                            <TextBlock Text="{Binding SelectionInterfaceText}"
+                                       Style="{StaticResource ConsoleMonoStyle}"
+                                       TextWrapping="Wrap" />
+
+                            <TextBlock Text="UDP lease"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       Margin="0,12,0,2" />
+                            <TextBlock Text="{Binding SelectionUdpText}"
+                                       Style="{StaticResource ConsoleMonoStyle}"
+                                       TextWrapping="Wrap" />
+
+                            <TextBlock Text="统计口径"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       Margin="0,12,0,2" />
+                            <Border Style="{StaticResource ConsoleSubPanelStyle}"
+                                    Padding="8"
+                                    Background="{Binding SelectionStatsApproximate, Converter={StaticResource ToneSurface}}">
+                                <TextBlock Text="{Binding SelectionStatsScopeText}"
+                                           FontSize="12"
+                                           TextWrapping="Wrap"
+                                           Foreground="{StaticResource ConsoleTextBrush}" />
+                            </Border>
+                            <TextBlock Text="{Binding SelectionTransferText}"
+                                       Style="{StaticResource ConsoleMonoStyle}"
+                                       Margin="0,4,0,0" />
+                            <TextBlock Text="{Binding SelectionPacketText}"
+                                       Style="{StaticResource ConsoleMonoStyle}"
+                                       Foreground="{StaticResource ConsoleMutedTextBrush}" />
+
+                            <TextBlock Text="时间"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       Margin="0,12,0,2" />
+                            <TextBlock Text="{Binding SelectionCreatedAtText, StringFormat=创建 {0}}"
+                                       Style="{StaticResource ConsoleMonoStyle}" />
+                            <TextBlock Text="{Binding SelectionLastActivityText, StringFormat=最后活动 {0}}"
+                                       Style="{StaticResource ConsoleMonoStyle}" />
+                            <TextBlock Text="{Binding SelectionClosedAtText, StringFormat=关闭 {0}}"
+                                       Style="{StaticResource ConsoleMonoStyle}" />
+
+                            <TextBlock Text="关闭原因"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       Margin="0,12,0,2" />
+                            <TextBlock Text="{Binding SelectionCloseReasonText}"
+                                       Style="{StaticResource ConsoleMonoStyle}"
+                                       TextWrapping="Wrap" />
+
+                            <TextBlock Text="标识"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       Margin="0,12,0,2" />
+                            <TextBlock Text="{Binding SelectionIdentityText}"
+                                       Style="{StaticResource ConsoleMonoStyle}"
+                                       Foreground="{StaticResource ConsoleMutedTextBrush}"
+                                       TextWrapping="Wrap" />
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+        </Grid>
+
+        <DockPanel Grid.Row="4" Margin="0,6,0,0" LastChildFill="False">
+            <TextBlock Text="{Binding StatusText}"
+                       Style="{StaticResource ConsoleCaptionStyle}"
+                       DockPanel.Dock="Left"
+                       VerticalAlignment="Center" />
+            <TextBlock Text="{Binding FilterSummary}"
+                       Style="{StaticResource ConsoleCaptionStyle}"
+                       DockPanel.Dock="Right"
+                       VerticalAlignment="Center" />
+        </DockPanel>
+    </Grid>
+</UserControl>

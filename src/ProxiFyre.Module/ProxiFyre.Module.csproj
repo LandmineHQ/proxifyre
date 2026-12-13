@@ -22,33 +22,54 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\Shared\ConnectionTelemetry.cs" Link="Shared\ConnectionTelemetry.cs" />
     <Compile Include="..\Shared\LicenseKey.cs" Link="Shared\LicenseKey.cs" />
     <Compile Include="..\Shared\ModuleMessageProtocol.cs" Link="Shared\ModuleMessageProtocol.cs" />
     <Compile Include="..\Shared\TrafficTelemetry.cs" Link="Shared\TrafficTelemetry.cs" />
     <Compile Include="..\ProxiFyre\Configuration\AppConfiguration.cs" Link="Configuration\AppConfiguration.cs" />
     <Compile Include="..\ProxiFyre\Configuration\DynamicAppConfiguration.cs" Link="Configuration\DynamicAppConfiguration.cs" />
+    <Compile Include="..\ProxiFyre\ModuleLoading\Control\ModuleCommandDispatcher.cs" Link="Control\ModuleCommandDispatcher.cs" />
+    <Compile Include="..\ProxiFyre\ModuleLoading\Control\ModuleControlContracts.cs" Link="Control\ModuleControlContracts.cs" />
+    <Compile Include="..\ProxiFyre\ModuleLoading\Control\ModuleEventBroker.cs" Link="Control\ModuleEventBroker.cs" />
+    <Compile Include="..\ProxiFyre\ModuleLoading\Control\ModuleHeartbeatMonitor.cs" Link="Control\ModuleHeartbeatMonitor.cs" />
+    <Compile Include="..\ProxiFyre\ModuleLoading\Control\ModuleLogRouter.cs" Link="Control\ModuleLogRouter.cs" />
+    <Compile Include="..\ProxiFyre\ModuleLoading\Control\ModuleRelaySession.cs" Link="Control\ModuleRelaySession.cs" />
+    <Compile Include="..\ProxiFyre\ModuleLoading\Control\ModuleSessionAuthorizer.cs" Link="Control\ModuleSessionAuthorizer.cs" />
     <Compile Include="..\ProxiFyre\Logging\DetailedLoggingState.cs" Link="Logging\DetailedLoggingState.cs" />
     <Compile Include="..\ProxiFyre\Logging\CoreLogger.cs" Link="Logging\CoreLogger.cs" />
+    <Compile Include="..\ProxiFyre\Logging\LogEntry.cs" Link="Logging\LogEntry.cs" />
     <Compile Include="..\ProxiFyre\Network\NetworkEndpointResolver.cs" Link="Network\NetworkEndpointResolver.cs" />
     <Compile Include="..\ProxiFyre\Network\NetworkInterfaceIndexResolver.cs" Link="Network\NetworkInterfaceIndexResolver.cs" />
     <Compile Include="..\ProxiFyre\Network\NetworkKeys.cs" Link="Network\NetworkKeys.cs" />
+    <Compile Include="..\ProxiFyre\Network\FlowProcessAttributor.cs" Link="Network\FlowProcessAttributor.cs" />
+    <Compile Include="..\ProxiFyre\Network\SocketInterfacePinning.cs" Link="Network\SocketInterfacePinning.cs" />
+    <Compile Include="..\ProxiFyre\Network\TrafficTelemetryClient.cs" Link="Network\TrafficTelemetryClient.cs" />
     <Compile Include="..\ProxiFyre\Network\TlsSniParser.cs" Link="Network\TlsSniParser.cs" />
     <Compile Include="..\ProxiFyre\Network\WinDivertAddress.cs" Link="Network\WinDivertAddress.cs" />
     <Compile Include="..\ProxiFyre\Network\WinDivertDnsSpoofHandler.cs" Link="Network\WinDivertDnsSpoofHandler.cs" />
     <Compile Include="..\ProxiFyre\Network\WinDivertFlowTracker.cs" Link="Network\WinDivertFlowTracker.cs" />
     <Compile Include="..\ProxiFyre\Network\WinDivertNative.cs" Link="Network\WinDivertNative.cs" />
+    <Compile Include="..\ProxiFyre\Network\WinDivertProfile.cs" Link="Network\WinDivertProfile.cs" />
+    <Compile Include="..\ProxiFyre\Network\WinDivertRuntimeDiagnostics.cs" Link="Network\WinDivertRuntimeDiagnostics.cs" />
+    <Compile Include="..\ProxiFyre\Network\WinDivertRuntimeInspector.cs" Link="Network\WinDivertRuntimeInspector.cs" />
+    <Compile Include="..\ProxiFyre\Network\WinDivertServiceDiagnostics.cs" Link="Network\WinDivertServiceDiagnostics.cs" />
     <Compile Include="..\ProxiFyre\Network\WinDivertPacketBuilder.cs" Link="Network\WinDivertPacketBuilder.cs" />
     <Compile Include="..\ProxiFyre\Network\WinDivertPacketInjector.cs" Link="Network\WinDivertPacketInjector.cs" />
     <Compile Include="..\ProxiFyre\Network\WinDivertPacketRouter.cs" Link="Network\WinDivertPacketRouter.cs" />
     <Compile Include="..\ProxiFyre\Network\WinDivertUdpRelay.cs" Link="Network\WinDivertUdpRelay.cs" />
+    <Compile Include="..\ProxiFyre\PacketFiltering\CapturedPacketInfo.cs" Link="PacketFiltering\CapturedPacketInfo.cs" />
     <Compile Include="..\ProxiFyre\PacketFiltering\PacketView.cs" Link="PacketFiltering\PacketView.cs" />
     <Compile Include="..\ProxiFyre\PacketFiltering\PacketWakeSignal.cs" Link="PacketFiltering\PacketWakeSignal.cs" />
     <Compile Include="..\ProxiFyre\Process\ProcessLookup.cs" Link="Process\ProcessLookup.cs" />
     <Compile Include="..\ProxiFyre\Process\ProcessMatcher.cs" Link="Process\ProcessMatcher.cs" />
+    <Compile Include="..\ProxiFyre\Relay\ConnectionRegistry.cs" Link="Relay\ConnectionRegistry.cs" />
     <Compile Include="..\ProxiFyre\Relay\RelayService.cs" Link="Relay\RelayService.cs" />
     <Compile Include="..\ProxiFyre\Relay\TcpDirectRelay.cs" Link="Relay\TcpDirectRelay.cs" />
+    <Compile Include="..\ProxiFyre\Relay\TcpRelayConnection.cs" Link="Relay\TcpRelayConnection.cs" />
     <Compile Include="..\ProxiFyre\Relay\TrafficCounter.cs" Link="Relay\TrafficCounter.cs" />
+    <Compile Include="..\ProxiFyre\Relay\TrafficRateSampler.cs" Link="Relay\TrafficRateSampler.cs" />
     <Compile Include="..\ProxiFyre\Relay\UdpDirectRelay.cs" Link="Relay\UdpDirectRelay.cs" />
+    <Compile Include="..\ProxiFyre\Relay\UdpRelaySocket.cs" Link="Relay\UdpRelaySocket.cs" />
   </ItemGroup>
 </Project>
 

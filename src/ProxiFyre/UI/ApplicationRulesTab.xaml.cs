@@ -22,6 +22,16 @@ public partial class ApplicationRulesTab : UserControl
 
     public string SearchText => SearchBox.Text;
 
+    /// <summary>
+    /// Moves keyboard focus to the rule search box and selects its text. Called
+    /// by the console host for Ctrl+F on the rules page.
+    /// </summary>
+    internal void FocusSearch()
+    {
+        SearchBox.Focus();
+        SearchBox.SelectAll();
+    }
+
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         SearchChanged?.Invoke(this, EventArgs.Empty);

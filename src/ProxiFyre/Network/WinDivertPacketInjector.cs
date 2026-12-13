@@ -3,6 +3,15 @@ using System.Net.Sockets;
 
 namespace ProxiFyre;
 
+/// <summary>
+/// Injects relay-built packets back into the stack as inbound traffic.
+///
+/// Every packet here is a complete IP datagram with its checksums already
+/// computed, so the address carries the driver's "checksum valid" bits. Without
+/// those bits the driver recomputes the transport checksum over what it can see,
+/// which is wrong for a fragmented datagram (only the first fragment has a UDP
+/// header) and for an ICMP error that quotes another datagram.
+/// </summary>
 internal sealed class WinDivertPacketInjector
 {
     private readonly WinDivertHandle _handle;
@@ -46,8 +55,10 @@ internal sealed class WinDivertPacketInjector
         {
             if (_detailedLogging.Enabled)
             {
-                _log(
-                    $"WinDivert TCP injection could not resolve endpoints for {target.ClientEndpoint} <- {target.RemoteEndpoint}.");
+                _warningLog(
+                    $"WinDivert TCP injection could not resolve endpoints for {target.ClientEndpoint} <- {target.RemoteEndpoint}: " +
+                    $"client=null?{target.ClientAddress is null}, clientPort={target.ClientPort}, remotePort={target.RemotePort}, " +
+                    $"interfaceIndex={target.InterfaceIndex}. The injected segment was dropped.");
             }
 
             return false;
@@ -61,15 +72,19 @@ internal sealed class WinDivertPacketInjector
                 clientAddress,
                 target.ClientPort,
                 segment);
+            var ipv6 = remoteAddress.AddressFamily == AddressFamily.InterNetworkV6;
             var address = WinDivertAddress.CreateInbound(
                 interfaceIndex,
                 subInterfaceIndex,
-                ipv6: remoteAddress.AddressFamily == AddressFamily.InterNetworkV6);
+                ipv6,
+                ipChecksum: !ipv6,
+                tcpChecksum: true);
             if (!WinDivertNative.TrySend(_handle, packet, address, out var error))
             {
                 Interlocked.Increment(ref _tcpSendFailed);
-                _log(
-                    $"WinDivert TCP injection failed for {target.ClientEndpoint} <- {target.RemoteEndpoint}: {new System.ComponentModel.Win32Exception(error).Message}");
+                _warningLog(
+                    $"WinDivert TCP injection failed for {target.ClientEndpoint} <- {target.RemoteEndpoint}: " +
+                    $"{WinDivertErrorCatalog.SymbolFor(error)}: {new System.ComponentModel.Win32Exception(error).Message}");
                 return false;
             }
 
@@ -87,8 +102,9 @@ internal sealed class WinDivertPacketInjector
         catch (Exception ex)
         {
             Interlocked.Increment(ref _tcpSendFailed);
-            _log(
-                $"WinDivert TCP injection failed for {target.ClientEndpoint} <- {target.RemoteEndpoint}: {ex.Message}");
+            _warningLog(
+                $"WinDivert TCP injection failed for {target.ClientEndpoint} <- {target.RemoteEndpoint}: " +
+                $"{ex.GetType().Name}: {ex.Message}");
             return false;
         }
     }
@@ -108,7 +124,18 @@ internal sealed class WinDivertPacketInjector
             return false;
         }
 
-        var sourceAddress = MapAddressToFamily(remoteEndPoint.Address, clientAddress.AddressFamily);
+        if (!NetworkAddress.TryNormalizeForFamily(
+                remoteEndPoint.Address,
+                clientAddress.AddressFamily,
+                out var sourceAddress))
+        {
+            _warningLog(
+                $"WinDivert UDP injection refused a cross-family response for {target.ClientEndpoint}: " +
+                $"remote={remoteEndPoint.Address} ({remoteEndPoint.Address.AddressFamily}) does not match " +
+                $"client={clientAddress} ({clientAddress.AddressFamily}).");
+            return false;
+        }
+
         try
         {
             var packets = WinDivertPacketBuilder.BuildUdpFragments(
@@ -118,17 +145,25 @@ internal sealed class WinDivertPacketInjector
                 target.ClientPort,
                 payload.Span,
                 target.AdapterMtu);
+            var ipv6 = clientAddress.AddressFamily == AddressFamily.InterNetworkV6;
+            // The UDP checksum was computed over the whole datagram before it was
+            // split. It is valid for the first fragment only: the later fragments carry
+            // no UDP header, so advertising "UDP checksum valid" on them would tell the
+            // driver to accept a header they do not have.
             var address = WinDivertAddress.CreateInbound(
                 interfaceIndex,
                 subInterfaceIndex,
-                ipv6: clientAddress.AddressFamily == AddressFamily.InterNetworkV6);
+                ipv6,
+                ipChecksum: !ipv6,
+                udpChecksum: packets.Count == 1);
             foreach (var packet in packets)
             {
                 if (!WinDivertNative.TrySend(_handle, packet, address, out var error))
                 {
                     Interlocked.Increment(ref _udpSendFailed);
-                    _log(
-                        $"WinDivert UDP injection failed for {target.ClientEndpoint} <- {remoteEndPoint}: {new System.ComponentModel.Win32Exception(error).Message}");
+                    _warningLog(
+                        $"WinDivert UDP injection failed for {target.ClientEndpoint} <- {remoteEndPoint}: " +
+                        $"{WinDivertErrorCatalog.SymbolFor(error)}: {new System.ComponentModel.Win32Exception(error).Message}");
                     return false;
                 }
             }
@@ -139,8 +174,87 @@ internal sealed class WinDivertPacketInjector
         catch (Exception ex)
         {
             Interlocked.Increment(ref _udpSendFailed);
-            _log(
-                $"WinDivert UDP injection failed for {target.ClientEndpoint} <- {remoteEndPoint}: {ex.Message}");
+            _warningLog(
+                $"WinDivert UDP injection failed for {target.ClientEndpoint} <- {remoteEndPoint}: " +
+                $"{ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Injects one UDP datagram from an explicit endpoint pair.
+    ///
+    /// This exists for responses that are not tied to a relay target's socket, such
+    /// as the DNS interceptor's synthesized answer, which replies to the client from
+    /// the DNS server's own address and port.
+    /// </summary>
+    public bool InjectUdpPacket(
+        IPAddress sourceAddress,
+        ushort sourcePort,
+        IPAddress destinationAddress,
+        ushort destinationPort,
+        uint interfaceIndex,
+        uint subInterfaceIndex,
+        ReadOnlySpan<byte> payload,
+        int adapterMtu = 1500)
+    {
+        var destination = NetworkAddress.Normalize(destinationAddress);
+        if (!NetworkAddress.TryNormalizeForFamily(
+                sourceAddress,
+                destination.AddressFamily,
+                out var source))
+        {
+            _warningLog(
+                $"WinDivert UDP injection refused a cross-family datagram: source={sourceAddress} " +
+                $"({sourceAddress.AddressFamily}), destination={destinationAddress} ({destinationAddress.AddressFamily}).");
+            return false;
+        }
+
+        if (interfaceIndex == 0)
+        {
+            _warningLog(
+                $"WinDivert UDP injection refused {source}:{sourcePort} -> {destination}:{destinationPort} " +
+                "because no capture interface index was supplied.");
+            return false;
+        }
+
+        try
+        {
+            var packets = WinDivertPacketBuilder.BuildUdpFragments(
+                source,
+                sourcePort,
+                destination,
+                destinationPort,
+                payload,
+                adapterMtu);
+            var ipv6 = destination.AddressFamily == AddressFamily.InterNetworkV6;
+            var address = WinDivertAddress.CreateInbound(
+                interfaceIndex,
+                subInterfaceIndex,
+                ipv6,
+                ipChecksum: !ipv6,
+                udpChecksum: packets.Count == 1);
+            foreach (var packet in packets)
+            {
+                if (!WinDivertNative.TrySend(_handle, packet, address, out var error))
+                {
+                    Interlocked.Increment(ref _udpSendFailed);
+                    _warningLog(
+                        $"WinDivert UDP injection failed for {destination}:{destinationPort} <- {source}:{sourcePort}: " +
+                        $"{WinDivertErrorCatalog.SymbolFor(error)}: {new System.ComponentModel.Win32Exception(error).Message}");
+                    return false;
+                }
+            }
+
+            Interlocked.Increment(ref _udpSendSucceeded);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref _udpSendFailed);
+            _warningLog(
+                $"WinDivert UDP injection failed for {destination}:{destinationPort} <- {source}:{sourcePort}: " +
+                $"{ex.GetType().Name}: {ex.Message}");
             return false;
         }
     }
@@ -161,7 +275,18 @@ internal sealed class WinDivertPacketInjector
             return;
         }
 
-        var remoteAddress = MapAddressToFamily(remoteEndPoint.Address, clientAddress.AddressFamily);
+        if (!NetworkAddress.TryNormalizeForFamily(
+                remoteEndPoint.Address,
+                clientAddress.AddressFamily,
+                out var remoteAddress))
+        {
+            _warningLog(
+                $"WinDivert UDP error injection refused a cross-family quote for {target.ClientEndpoint}: " +
+                $"remote={remoteEndPoint.Address} ({remoteEndPoint.Address.AddressFamily}) does not match " +
+                $"client={clientAddress} ({clientAddress.AddressFamily}).");
+            return;
+        }
+
         try
         {
             var packet = WinDivertPacketBuilder.BuildUdpError(
@@ -170,21 +295,28 @@ internal sealed class WinDivertPacketInjector
                 clientAddress,
                 target.ClientPort,
                 originalPayload.Span,
-                socketError);
+                socketError,
+                target.AdapterMtu);
+            var ipv6 = clientAddress.AddressFamily == AddressFamily.InterNetworkV6;
+            // An ICMP error is not TCP or UDP, so only the IPv4 header checksum bit
+            // applies; IPv6 has no header checksum at all.
             var address = WinDivertAddress.CreateInbound(
                 interfaceIndex,
                 subInterfaceIndex,
-                ipv6: clientAddress.AddressFamily == AddressFamily.InterNetworkV6);
+                ipv6,
+                ipChecksum: !ipv6);
             if (!WinDivertNative.TrySend(_handle, packet, address, out var error))
             {
-                _log(
-                    $"WinDivert UDP error injection failed for {target.ClientEndpoint} <- {remoteEndPoint}: {new System.ComponentModel.Win32Exception(error).Message}");
+                _warningLog(
+                    $"WinDivert UDP error injection failed for {target.ClientEndpoint} <- {remoteEndPoint}: " +
+                    $"{WinDivertErrorCatalog.SymbolFor(error)}: {new System.ComponentModel.Win32Exception(error).Message}");
             }
         }
         catch (Exception ex)
         {
-            _log(
-                $"WinDivert UDP error injection failed for {target.ClientEndpoint} <- {remoteEndPoint}: {ex.Message}");
+            _warningLog(
+                $"WinDivert UDP error injection failed for {target.ClientEndpoint} <- {remoteEndPoint}: " +
+                $"{ex.GetType().Name}: {ex.Message}");
         }
     }
 
@@ -227,20 +359,5 @@ internal sealed class WinDivertPacketInjector
         }
 
         return interfaceIndex > 0;
-    }
-
-    private static IPAddress MapAddressToFamily(IPAddress address, AddressFamily addressFamily)
-    {
-        if (addressFamily == AddressFamily.InterNetwork && address.AddressFamily == AddressFamily.InterNetworkV6)
-        {
-            return address.MapToIPv4();
-        }
-
-        if (addressFamily == AddressFamily.InterNetworkV6 && address.AddressFamily == AddressFamily.InterNetwork)
-        {
-            return address.MapToIPv6();
-        }
-
-        return address;
     }
 }

@@ -1,5 +1,9 @@
 namespace ProxiFyre;
 
+/// <summary>
+/// Raw cumulative relay payload counters. Reading them never computes a rate
+/// and never publishes telemetry: the data plane only performs atomic adds.
+/// </summary>
 internal sealed class TrafficCounter
 {
     private long _tcpUploadBytes;
@@ -27,28 +31,22 @@ internal sealed class TrafficCounter
         Add(ref _udpDownloadBytes, bytes);
     }
 
-    public TrafficSnapshot Snapshot(TrafficSnapshot previous, double elapsedSeconds = 1)
+    /// <summary>Reads the four cumulative values without deriving rates.</summary>
+    public TrafficTotals Read()
     {
-        var tcpUploadBytes = Interlocked.Read(ref _tcpUploadBytes);
-        var tcpDownloadBytes = Interlocked.Read(ref _tcpDownloadBytes);
-        var udpUploadBytes = Interlocked.Read(ref _udpUploadBytes);
-        var udpDownloadBytes = Interlocked.Read(ref _udpDownloadBytes);
-        var uploadBytes = tcpUploadBytes + udpUploadBytes;
-        var downloadBytes = tcpDownloadBytes + udpDownloadBytes;
-        var interval = elapsedSeconds <= 0 ? 1 : elapsedSeconds;
-        return new TrafficSnapshot(
-            uploadBytes,
-            downloadBytes,
-            Rate(uploadBytes, previous.UploadBytes, interval),
-            Rate(downloadBytes, previous.DownloadBytes, interval),
-            tcpUploadBytes,
-            tcpDownloadBytes,
-            Rate(tcpUploadBytes, previous.TcpUploadBytes, interval),
-            Rate(tcpDownloadBytes, previous.TcpDownloadBytes, interval),
-            udpUploadBytes,
-            udpDownloadBytes,
-            Rate(udpUploadBytes, previous.UdpUploadBytes, interval),
-            Rate(udpDownloadBytes, previous.UdpDownloadBytes, interval));
+        return new TrafficTotals(
+            Interlocked.Read(ref _tcpUploadBytes),
+            Interlocked.Read(ref _tcpDownloadBytes),
+            Interlocked.Read(ref _udpUploadBytes),
+            Interlocked.Read(ref _udpDownloadBytes));
+    }
+
+    public void Reset()
+    {
+        Interlocked.Exchange(ref _tcpUploadBytes, 0);
+        Interlocked.Exchange(ref _tcpDownloadBytes, 0);
+        Interlocked.Exchange(ref _udpUploadBytes, 0);
+        Interlocked.Exchange(ref _udpDownloadBytes, 0);
     }
 
     private static void Add(ref long counter, long bytes)
@@ -58,13 +56,24 @@ internal sealed class TrafficCounter
             Interlocked.Add(ref counter, bytes);
         }
     }
-
-    private static long Rate(long current, long previous, double elapsedSeconds)
-    {
-        return (long)Math.Max(0, (current - previous) / elapsedSeconds);
-    }
 }
 
+/// <summary>One point-in-time read of the cumulative relay counters.</summary>
+internal readonly record struct TrafficTotals(
+    long TcpUploadBytes,
+    long TcpDownloadBytes,
+    long UdpUploadBytes,
+    long UdpDownloadBytes)
+{
+    public long UploadBytes => TcpUploadBytes + UdpUploadBytes;
+
+    public long DownloadBytes => TcpDownloadBytes + UdpDownloadBytes;
+}
+
+/// <summary>
+/// Snapshot published to the UI and the CLI. The cumulative fields are relay
+/// payload bytes; the rate fields are derived by <see cref="TrafficRateSampler"/>.
+/// </summary>
 internal readonly record struct TrafficSnapshot(
     long UploadBytes,
     long DownloadBytes,

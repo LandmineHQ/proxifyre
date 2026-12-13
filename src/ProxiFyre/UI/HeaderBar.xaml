@@ -79,8 +79,7 @@
                 <Border x:Name="StatusBadge"
                         Padding="10,6"
                         CornerRadius="16"
-                        Background="#EEF2F7"
-                        Margin="0,0,10,0">
+                        Background="#EEF2F7">
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
                         <Ellipse x:Name="StatusDot"
                                  Width="8"
@@ -94,25 +93,6 @@
                                    Foreground="#475467" />
                     </StackPanel>
                 </Border>
-
-                <Button x:Name="StartStopButton"
-                        Width="138"
-                        Click="StartStopButton_Click"
-                        Background="{StaticResource SuccessBrush}"
-                        Foreground="White">
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                        <Path x:Name="StartStopIcon"
-                              Width="14"
-                              Height="14"
-                              Fill="White"
-                              Stretch="Uniform"
-                              Data="M 2 1 L 13 7 L 2 13 Z"
-                              Margin="0,0,8,0" />
-                        <TextBlock x:Name="StartStopButtonText"
-                                   Text="载入模组"
-                                   FontWeight="SemiBold" />
-                    </StackPanel>
-                </Button>
             </StackPanel>
         </Grid>
     </Border>

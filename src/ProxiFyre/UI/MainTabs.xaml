@@ -2,50 +2,145 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:local="clr-namespace:ProxiFyre"
-             Background="Transparent">
-    <UserControl.Resources>
-        <SolidColorBrush x:Key="PanelBrush" Color="#FFFFFF" />
-        <SolidColorBrush x:Key="BorderBrush" Color="#D8DEE8" />
-
-        <Style TargetType="TabControl">
-            <Setter Property="Background" Value="Transparent" />
-            <Setter Property="BorderThickness" Value="0" />
-        </Style>
-
-        <Style TargetType="TabItem">
-            <Setter Property="Padding" Value="14,7" />
-            <Setter Property="Margin" Value="0,0,4,0" />
-            <Setter Property="FontWeight" Value="SemiBold" />
-        </Style>
-    </UserControl.Resources>
-
-    <Border Background="{StaticResource PanelBrush}"
-            BorderBrush="{StaticResource BorderBrush}"
-            BorderThickness="1"
-            CornerRadius="8"
-            Padding="0">
+             Background="Transparent"
+             Focusable="False">
+    <Border Style="{StaticResource ConsolePanelStyle}" ClipToBounds="True">
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="*" />
+                <RowDefinition Height="1" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <TabControl>
-                <TabItem Header="应用规则">
-                    <local:ApplicationRulesTab x:Name="ApplicationRulesTab" />
-                </TabItem>
-                <TabItem Header="运行信息">
-                    <local:RuntimeInfoTab x:Name="RuntimeInfoTab" />
-                </TabItem>
-                <TabItem Header="设置">
-                    <local:SettingsTab x:Name="SettingsTab" />
-                </TabItem>
-                <TabItem Header="日志">
-                    <local:LogsTab x:Name="LogsTab" />
-                </TabItem>
-            </TabControl>
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="196" MinWidth="168" MaxWidth="240" />
+                    <ColumnDefinition Width="1" />
+                    <ColumnDefinition Width="*" MinWidth="480" />
+                </Grid.ColumnDefinitions>
 
-            <local:TrafficStatusBar x:Name="TrafficStatusBar" Grid.Row="1" />
+                <!-- Navigation rail -->
+                <Border Background="{StaticResource ConsoleSubPanelBrush}"
+                        Padding="10,12,10,10"
+                        AutomationProperties.Name="主导航">
+                    <DockPanel LastChildFill="True">
+                        <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+                            <Border Style="{StaticResource ConsoleSeparatorStyle}" Margin="0,0,0,8" />
+                            <TextBlock Text="Ctrl+1…6 切换页面"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       FontSize="11" />
+                            <TextBlock Text="Ctrl+F 搜索 · F5 刷新"
+                                       Style="{StaticResource ConsoleCaptionStyle}"
+                                       FontSize="11"
+                                       Margin="0,2,0,0" />
+                        </StackPanel>
+
+                        <StackPanel>
+                            <RadioButton x:Name="NavOverview"
+                                         Style="{StaticResource ConsoleNavButtonStyle}"
+                                         GroupName="MainNav"
+                                         Content="总览"
+                                         Tag="1"
+                                         IsChecked="True"
+                                         Click="NavOverview_Click"
+                                         AutomationProperties.Name="总览"
+                                         ToolTip="运行状态、目标进程、规则数量、连接与速率汇总。Ctrl+1" />
+                            <RadioButton x:Name="NavConnections"
+                                         Style="{StaticResource ConsoleNavButtonStyle}"
+                                         GroupName="MainNav"
+                                         Content="连接"
+                                         Tag="2"
+                                         Click="NavConnections_Click"
+                                         AutomationProperties.Name="连接"
+                                         ToolTip="relay 实际报告的连接表与详情。Ctrl+2" />
+                            <RadioButton x:Name="NavRules"
+                                         Style="{StaticResource ConsoleNavButtonStyle}"
+                                         GroupName="MainNav"
+                                         Content="应用规则"
+                                         Tag="3"
+                                         Click="NavRules_Click"
+                                         AutomationProperties.Name="应用规则"
+                                         ToolTip="应用 / 目录 / 自定义规则列表与搜索。Ctrl+3" />
+                            <RadioButton x:Name="NavLogs"
+                                         Style="{StaticResource ConsoleNavButtonStyle}"
+                                         GroupName="MainNav"
+                                         Content="日志"
+                                         Tag="4"
+                                         Click="NavLogs_Click"
+                                         AutomationProperties.Name="日志"
+                                         ToolTip="按级别、类别与文本过滤日志。Ctrl+4" />
+                            <RadioButton x:Name="NavDiagnostics"
+                                         Style="{StaticResource ConsoleNavButtonStyle}"
+                                         GroupName="MainNav"
+                                         Content="诊断"
+                                         Tag="5"
+                                         Click="NavDiagnostics_Click"
+                                         AutomationProperties.Name="诊断"
+                                         ToolTip="WinDivert 环境只读检查与报告导出。Ctrl+5" />
+                            <RadioButton x:Name="NavSettings"
+                                         Style="{StaticResource ConsoleNavButtonStyle}"
+                                         GroupName="MainNav"
+                                         Content="设置"
+                                         Tag="6"
+                                         Click="NavSettings_Click"
+                                         AutomationProperties.Name="设置"
+                                         ToolTip="UU 运行时补丁与详细日志开关。Ctrl+6" />
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
+                <Border Grid.Column="1" Background="{StaticResource ConsoleBorderBrush}" />
+
+                <!-- Content host. Pages stay alive so scroll position, filters and
+                     selection survive navigation. -->
+                <Grid Grid.Column="2" Margin="14,12,14,12">
+
+                    <Grid x:Name="OverviewPanel" Visibility="Visible">
+                        <local:DashboardView x:Name="DashboardHost" />
+                    </Grid>
+
+                    <Grid x:Name="ConnectionsPanel" Visibility="Collapsed">
+                        <local:ConnectionsView x:Name="ConnectionsHost" />
+                    </Grid>
+
+                    <Grid x:Name="RulesPanel" Visibility="Collapsed">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Border Style="{StaticResource ConsoleSubPanelStyle}"
+                                    Padding="10"
+                                    Margin="0,0,0,8">
+                                <local:RuleEntryBar x:Name="RuleEntryHost" />
+                            </Border>
+                            <Border Grid.Row="1"
+                                    Style="{StaticResource ConsolePanelStyle}"
+                                    ClipToBounds="True">
+                                <local:ApplicationRulesTab x:Name="RulesHost" />
+                            </Border>
+                        </Grid>
+                    </Grid>
+
+                    <Grid x:Name="LogsPanel" Visibility="Collapsed">
+                        <local:LogsTab x:Name="LogsHost" />
+                    </Grid>
+
+                    <Grid x:Name="DiagnosticsPanel" Visibility="Collapsed">
+                        <local:DiagnosticsView x:Name="DiagnosticsHost" />
+                    </Grid>
+
+                    <Grid x:Name="SettingsPanel" Visibility="Collapsed">
+                        <Border Style="{StaticResource ConsolePanelStyle}" ClipToBounds="True">
+                            <local:SettingsTab x:Name="SettingsHost" />
+                        </Border>
+                    </Grid>
+                </Grid>
+            </Grid>
+
+            <Border Grid.Row="1" Background="{StaticResource ConsoleBorderBrush}" />
+
+            <local:TrafficStatusBar x:Name="StatusBar" Grid.Row="2" Margin="12,6,12,8" />
         </Grid>
     </Border>
 </UserControl>

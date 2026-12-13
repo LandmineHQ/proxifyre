@@ -31,14 +31,21 @@ internal static class CoreLogReporter
         Console.WriteLine("core log summary:");
         PrintCounts(lines, ["APP TCP CONNECT", "APP UDP CONNECT"]);
 
+        // Count by the structured level token rather than by substrings such as
+        // "failed": the WARN/ERROR prefix survives message edits and cannot
+        // report a successful recovery as a failure.
+        var warnCount = lines.Count(static line => line.Contains(" [WARN] ", StringComparison.Ordinal));
+        var errorCount = lines.Count(static line => line.Contains(" [ERROR] ", StringComparison.Ordinal));
+        Console.WriteLine($"  WARN: {warnCount}");
+        Console.WriteLine($"  ERROR: {errorCount}");
+
         var errorPatterns = new[]
         {
             "WinDivert TCP relay",
             "WinDivert UDP relay",
             "WinDivert receive failed",
             "DIRECT UDP send failed",
-            "UDP relay remote receive failed",
-            "failed"
+            "UDP relay remote receive failed"
         };
         PrintNonZeroCounts(lines, errorPatterns);
 
@@ -103,7 +110,8 @@ internal static class CoreLogReporter
             || line.Contains("RESTORE UDP", StringComparison.Ordinal)
             || line.Contains("DIRECT UDP", StringComparison.Ordinal)
             || line.Contains("UDP relay", StringComparison.Ordinal)
-            || line.Contains("failed", StringComparison.OrdinalIgnoreCase)
+            || line.Contains(" [WARN] ", StringComparison.Ordinal)
+            || line.Contains(" [ERROR] ", StringComparison.Ordinal)
             || line.Contains("No direct target", StringComparison.Ordinal)
             || line.Contains("SendPacket", StringComparison.Ordinal);
     }

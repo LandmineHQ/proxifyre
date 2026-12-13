@@ -28,6 +28,7 @@
     <Using Remove='System.Windows.Forms' />
     <None Remove="Assets\AppIcon.ico" />
     <Resource Include="Assets\AppIcon.ico" />
+    <Compile Include="..\Shared\ConnectionTelemetry.cs" Link="Shared\ConnectionTelemetry.cs" />
     <Compile Include="..\Shared\LicenseKey.cs" Link="Shared\LicenseKey.cs" />
     <Compile Include="..\Shared\ModuleMessageProtocol.cs" Link="Shared\ModuleMessageProtocol.cs" />
     <Compile Include="..\Shared\TrafficTelemetry.cs" Link="Shared\TrafficTelemetry.cs" />

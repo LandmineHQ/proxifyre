@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -29,11 +30,8 @@ internal sealed class ProcessLookup
     private readonly TimeProvider _timeProvider;
     private readonly bool _logRefreshes;
     private readonly object _sync = new();
-    private Dictionary<TcpSessionKey, int> _tcpOwners = new();
-    private Dictionary<UdpEndpointKey, int> _tcpLocalOwners = new();
-    private Dictionary<ushort, int> _tcpPortOwners = new();
-    private Dictionary<UdpEndpointKey, int> _tcpListeners = new();
-    private Dictionary<UdpEndpointKey, int> _udpOwners = new();
+    private TcpTableSnapshot _tcpSnapshot = TcpTableSnapshot.Empty;
+    private UdpTableSnapshot _udpSnapshot = UdpTableSnapshot.Empty;
     private DateTimeOffset _lastTcpRefresh = DateTimeOffset.MinValue;
     private DateTimeOffset _lastUdpRefresh = DateTimeOffset.MinValue;
     private DateTimeOffset _nextTcpForcedRefresh = DateTimeOffset.MinValue;
@@ -72,26 +70,31 @@ internal sealed class ProcessLookup
             EnsureTcpFresh();
         }
 
-        if (_tcpOwners.TryGetValue(session, out var ownerPid) && ownerPid > 0)
+        // The snapshot is read once and reused for every probe in this call: a table
+        // swap between two dictionary lookups could otherwise produce a "session is
+        // owned but no local endpoint" answer from two different tables.
+        var snapshot = Volatile.Read(ref _tcpSnapshot);
+        if (snapshot.Owners.TryGetValue(session, out var ownerPid) && ownerPid > 0)
         {
             pid = ownerPid;
             return true;
         }
 
-        if (TryLookupTcpLocalPid(session.LocalAddress, session.LocalPort, out pid))
+        if (TryLookupTcpLocalPid(snapshot, session.LocalAddress, session.LocalPort, out pid))
         {
             return true;
         }
 
         RefreshTcp(force: true);
+        snapshot = Volatile.Read(ref _tcpSnapshot);
 
-        if (_tcpOwners.TryGetValue(session, out ownerPid) && ownerPid > 0)
+        if (snapshot.Owners.TryGetValue(session, out ownerPid) && ownerPid > 0)
         {
             pid = ownerPid;
             return true;
         }
 
-        return TryLookupTcpLocalPid(session.LocalAddress, session.LocalPort, out pid);
+        return TryLookupTcpLocalPid(snapshot, session.LocalAddress, session.LocalPort, out pid);
     }
 
     public ProcessInfo? LookupUdpOwner(UdpEndpointKey endpoint, bool forceRefresh = false)
@@ -128,54 +131,96 @@ internal sealed class ProcessLookup
 
     private bool TryLookupUdpPid(UdpEndpointKey endpoint, out int pid)
     {
-        if (_udpOwners.TryGetValue(endpoint, out pid))
+        return TryResolveUdpOwnerFromTable(Volatile.Read(ref _udpSnapshot).Owners, endpoint, out pid);
+    }
+
+    /// <summary>
+    /// Resolves a UDP endpoint against one owner table.
+    ///
+    /// The exact endpoint is tried first, then the same-family wildcard bind
+    /// (<c>0.0.0.0</c> or <c>::</c>) on the same port. An IPv4 endpoint is then
+    /// checked against an IPv6 wildcard: a dual-stack socket bound to <c>::</c>
+    /// owns IPv4 traffic too, but the IP Helper table reports it only as an IPv6
+    /// row, so without this last probe every IPv4 datagram sent through a
+    /// dual-stack socket would be attributed to nobody.
+    /// </summary>
+    internal static bool TryResolveUdpOwnerFromTable(
+        IReadOnlyDictionary<UdpEndpointKey, int> owners,
+        UdpEndpointKey endpoint,
+        out int pid)
+    {
+        if (owners.TryGetValue(endpoint, out pid) && pid > 0)
         {
-            return pid > 0;
+            return true;
         }
 
-        var wildcard = endpoint.LocalAddress.AddressFamily == AddressFamily.InterNetwork
-            ? IPAddress.Any
-            : IPAddress.IPv6Any;
-
-        if (_udpOwners.TryGetValue(new UdpEndpointKey(wildcard, endpoint.LocalPort), out pid))
+        var isIpv4 = endpoint.LocalAddress.AddressFamily == AddressFamily.InterNetwork;
+        var wildcard = isIpv4 ? IPAddress.Any : IPAddress.IPv6Any;
+        if (owners.TryGetValue(new UdpEndpointKey(wildcard, endpoint.LocalPort), out pid) && pid > 0)
         {
-            return pid > 0;
+            return true;
+        }
+
+        if (isIpv4
+            && owners.TryGetValue(new UdpEndpointKey(IPAddress.IPv6Any, endpoint.LocalPort), out pid)
+            && pid > 0)
+        {
+            return true;
         }
 
         pid = 0;
         return false;
     }
 
-    private bool TryLookupTcpLocalPid(IPAddress localAddress, ushort localPort, out int pid)
+    private static bool TryLookupTcpLocalPid(
+        TcpTableSnapshot snapshot,
+        IPAddress localAddress,
+        ushort localPort,
+        out int pid)
     {
         var endpoint = new UdpEndpointKey(localAddress, localPort);
-        if (_tcpLocalOwners.TryGetValue(endpoint, out pid))
+        if (snapshot.LocalOwners.TryGetValue(endpoint, out pid) && pid > 0)
         {
-            return pid > 0;
+            return true;
         }
 
-        if (_tcpListeners.TryGetValue(endpoint, out pid))
+        if (snapshot.Listeners.TryGetValue(endpoint, out pid) && pid > 0)
         {
-            return pid > 0;
+            return true;
         }
 
-        var wildcard = localAddress.AddressFamily == AddressFamily.InterNetwork
-            ? IPAddress.Any
-            : IPAddress.IPv6Any;
-
-        if (_tcpLocalOwners.TryGetValue(new UdpEndpointKey(wildcard, localPort), out pid))
+        var isIpv4 = localAddress.AddressFamily == AddressFamily.InterNetwork;
+        var wildcard = isIpv4 ? IPAddress.Any : IPAddress.IPv6Any;
+        var wildcardEndpoint = new UdpEndpointKey(wildcard, localPort);
+        if (snapshot.LocalOwners.TryGetValue(wildcardEndpoint, out pid) && pid > 0)
         {
-            return pid > 0;
+            return true;
         }
 
-        if (_tcpListeners.TryGetValue(new UdpEndpointKey(wildcard, localPort), out pid))
+        if (snapshot.Listeners.TryGetValue(wildcardEndpoint, out pid) && pid > 0)
         {
-            return pid > 0;
+            return true;
         }
 
-        if (_tcpPortOwners.TryGetValue(localPort, out pid))
+        // Same dual-stack argument as for UDP: a listener bound to [::] also accepts
+        // IPv4 connections.
+        if (isIpv4)
         {
-            return pid > 0;
+            var dualStackEndpoint = new UdpEndpointKey(IPAddress.IPv6Any, localPort);
+            if (snapshot.LocalOwners.TryGetValue(dualStackEndpoint, out pid) && pid > 0)
+            {
+                return true;
+            }
+
+            if (snapshot.Listeners.TryGetValue(dualStackEndpoint, out pid) && pid > 0)
+            {
+                return true;
+            }
+        }
+
+        if (snapshot.PortOwners.TryGetValue(localPort, out pid) && pid > 0)
+        {
+            return true;
         }
 
         pid = 0;
@@ -222,12 +267,19 @@ internal sealed class ProcessLookup
             var localOwners = new Dictionary<UdpEndpointKey, int>();
             var portOwners = new Dictionary<ushort, int>();
             var listeners = new Dictionary<UdpEndpointKey, int>();
-            AddTcp4(owners, localOwners, portOwners, listeners);
-            AddTcp6(owners, localOwners, portOwners, listeners);
-            _tcpOwners = owners;
-            _tcpLocalOwners = localOwners;
-            _tcpPortOwners = portOwners;
-            _tcpListeners = listeners;
+            // A family whose query fails must not publish a table missing that family:
+            // it would replace real owners with an empty set and the relay would fall
+            // back to pass-through for every flow on that family until the next refresh.
+            var ipv4Succeeded = AddTcp4(owners, localOwners, portOwners, listeners);
+            var ipv6Succeeded = AddTcp6(owners, localOwners, portOwners, listeners);
+            if (!ipv4Succeeded && !ipv6Succeeded)
+            {
+                return;
+            }
+
+            Volatile.Write(
+                ref _tcpSnapshot,
+                new TcpTableSnapshot(owners, localOwners, portOwners, listeners));
             _lastTcpRefresh = now;
             if (_logRefreshes)
             {
@@ -257,9 +309,14 @@ internal sealed class ProcessLookup
             }
 
             var owners = new Dictionary<UdpEndpointKey, int>();
-            AddUdp4(owners);
-            AddUdp6(owners);
-            _udpOwners = owners;
+            var ipv4Succeeded = AddUdp4(owners);
+            var ipv6Succeeded = AddUdp6(owners);
+            if (!ipv4Succeeded && !ipv6Succeeded)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _udpSnapshot, new UdpTableSnapshot(owners));
             _lastUdpRefresh = now;
             if (_logRefreshes)
             {
@@ -268,13 +325,13 @@ internal sealed class ProcessLookup
         }
     }
 
-    private void AddTcp4(
+    private bool AddTcp4(
         Dictionary<TcpSessionKey, int> owners,
         Dictionary<UdpEndpointKey, int> localOwners,
         Dictionary<ushort, int> portOwners,
         Dictionary<UdpEndpointKey, int> listeners)
     {
-        QueryTable(
+        return QueryTable(
             "TCP IPv4 owner table",
             (IntPtr buffer, ref int size) => GetExtendedTcpTable(buffer, ref size, false, AfInet, TcpTableOwnerPidAll, 0),
             buffer =>
@@ -311,13 +368,13 @@ internal sealed class ProcessLookup
             });
     }
 
-    private void AddTcp6(
+    private bool AddTcp6(
         Dictionary<TcpSessionKey, int> owners,
         Dictionary<UdpEndpointKey, int> localOwners,
         Dictionary<ushort, int> portOwners,
         Dictionary<UdpEndpointKey, int> listeners)
     {
-        QueryTable(
+        return QueryTable(
             "TCP IPv6 owner table",
             (IntPtr buffer, ref int size) => GetExtendedTcpTable(buffer, ref size, false, AfInet6, TcpTableOwnerPidAll, 0),
             buffer =>
@@ -338,7 +395,10 @@ internal sealed class ProcessLookup
                         continue;
                     }
 
-                    var localAddress = new IPAddress(row.LocalAddr, row.LocalScopeId);
+                    // The scope id is deliberately dropped: a captured packet carries no
+                    // scope id, and keeping the table's copy makes every link-local lookup
+                    // miss. NetworkAddress.Normalize strips it from the other side.
+                    var localAddress = new IPAddress(row.LocalAddr);
                     AddTcpLocalOwner(localOwners, portOwners, localAddress, localPort, row.OwningPid);
                     if (remotePort == 0)
                     {
@@ -349,7 +409,7 @@ internal sealed class ProcessLookup
                         continue;
                     }
 
-                    owners[new TcpSessionKey(localAddress, new IPAddress(row.RemoteAddr, row.RemoteScopeId), localPort, remotePort)] = row.OwningPid;
+                    owners[new TcpSessionKey(localAddress, new IPAddress(row.RemoteAddr), localPort, remotePort)] = row.OwningPid;
                 }
             });
     }
@@ -393,9 +453,9 @@ internal sealed class ProcessLookup
         owners[key] = pid;
     }
 
-    private void AddUdp4(Dictionary<UdpEndpointKey, int> owners)
+    private bool AddUdp4(Dictionary<UdpEndpointKey, int> owners)
     {
-        QueryTable(
+        return QueryTable(
             "UDP IPv4 owner table",
             (IntPtr buffer, ref int size) => GetExtendedUdpTable(buffer, ref size, false, AfInet, UdpTableOwnerPid, 0),
             buffer =>
@@ -423,9 +483,9 @@ internal sealed class ProcessLookup
             });
     }
 
-    private void AddUdp6(Dictionary<UdpEndpointKey, int> owners)
+    private bool AddUdp6(Dictionary<UdpEndpointKey, int> owners)
     {
-        QueryTable(
+        return QueryTable(
             "UDP IPv6 owner table",
             (IntPtr buffer, ref int size) => GetExtendedUdpTable(buffer, ref size, false, AfInet6, UdpTableOwnerPid, 0),
             buffer =>
@@ -445,19 +505,30 @@ internal sealed class ProcessLookup
                         continue;
                     }
 
+                    // Scope id dropped for the same reason as in AddTcp6.
                     AddOwner(
                         owners,
-                        new UdpEndpointKey(new IPAddress(row.LocalAddr, row.LocalScopeId), localPort),
+                        new UdpEndpointKey(new IPAddress(row.LocalAddr), localPort),
                         row.OwningPid);
                 }
             });
     }
 
-    private void QueryTable(
+    /// <summary>
+    /// Runs one IP Helper table query and feeds the buffer to <paramref name="process"/>.
+    ///
+    /// Returns false when the table could not be read, so the caller can keep the
+    /// previous snapshot instead of publishing a table that is missing this family.
+    /// The size handshake is retried because the table can grow between the sizing
+    /// call and the fill call; a single retry was not enough under a busy host, where
+    /// the table gains rows faster than one pass can pick them up.
+    /// </summary>
+    private bool QueryTable(
         string tableName,
         QueryTableDelegate query,
         Action<IntPtr> process)
     {
+        const int maxAttempts = 3;
         var size = 0;
         var result = query(IntPtr.Zero, ref size);
         if (result != ErrorInsufficientBuffer && result != NoError)
@@ -465,28 +536,49 @@ internal sealed class ProcessLookup
             LogWarningThrottled(
                 $"process-table-size:{tableName}",
                 $"Process lookup {tableName} size query failed with Win32 error {result}; retaining the previous table.");
-            return;
+            return false;
         }
 
-        var buffer = Marshal.AllocHGlobal(size);
-        try
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
-            result = query(buffer, ref size);
-            if (result == NoError)
+            // The sizing call reports the exact byte count, but the table keeps growing
+            // between calls, so every attempt asks for extra headroom proportional to the
+            // table size.
+            var capacity = Math.Max(size, 1) + Math.Max(4096, size / 4);
+            var buffer = Marshal.AllocHGlobal(capacity);
+            try
             {
-                process(buffer);
+                var requested = capacity;
+                result = query(buffer, ref requested);
+                if (result == NoError)
+                {
+                    process(buffer);
+                    return true;
+                }
+
+                if (result != ErrorInsufficientBuffer)
+                {
+                    LogWarningThrottled(
+                        $"process-table-query:{tableName}",
+                        $"Process lookup {tableName} query failed with Win32 error {result}; retaining the previous table.");
+                    return false;
+                }
+
+                // The table outgrew the buffer again. Widen from the size the API just
+                // reported and retry.
+                size = requested;
             }
-            else
+            finally
             {
-                LogWarningThrottled(
-                    $"process-table-query:{tableName}",
-                    $"Process lookup {tableName} query failed with Win32 error {result}; retaining the previous table.");
+                Marshal.FreeHGlobal(buffer);
             }
         }
-        finally
-        {
-            Marshal.FreeHGlobal(buffer);
-        }
+
+        LogWarningThrottled(
+            $"process-table-retry:{tableName}",
+            $"Process lookup {tableName} still reported ERROR_INSUFFICIENT_BUFFER after {maxAttempts} attempts; " +
+            "retaining the previous table.");
+        return false;
     }
 
     private void LogWarningThrottled(string category, string message)
@@ -531,7 +623,7 @@ internal sealed class ProcessLookup
                 ? process.ProcessName
                 : process.ProcessName + ".exe";
 
-            var path = TryGetProcessImagePath(pid);
+            var path = TryGetProcessImagePath(pid, now, out var imagePathError);
             if (path is null)
             {
                 path = TryGetMainModulePath(process);
@@ -539,7 +631,15 @@ internal sealed class ProcessLookup
                 {
                     LogWarningThrottled(
                         "process-path-fallback",
-                        $"Process image path lookup fell back to MainModule for pid={pid}.");
+                        $"Process image path lookup fell back to MainModule for pid={pid}. " +
+                        $"QueryFullProcessImageName failed: {imagePathError}");
+                }
+                else if (!string.IsNullOrEmpty(imagePathError))
+                {
+                    LogWarningThrottled(
+                        "process-path-unavailable",
+                        $"Process image path is unavailable for pid={pid}; matching will use the process name only. " +
+                        $"Reason: {imagePathError}");
                 }
             }
 
@@ -549,16 +649,28 @@ internal sealed class ProcessLookup
             {
                 startTimeUtcTicks = process.StartTime.ToUniversalTime().Ticks;
             }
-            catch
+            catch (Exception startTimeException)
+                when (startTimeException is InvalidOperationException or Win32Exception or NotSupportedException)
             {
+                LogWarningThrottled(
+                    "process-start-time-unavailable",
+                    $"Process start time is unavailable for pid={pid}; identity validation will rely on the process image. " +
+                    $"Reason: {startTimeException.GetType().Name}: {startTimeException.Message}");
             }
 
             var processInfo = new ProcessInfo(pid, name, path, startTimeUtcTicks);
             _processCache[pid] = new CachedProcessInfo(processInfo, now + _processCacheTtl);
             return processInfo;
         }
-        catch
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or NotSupportedException)
         {
+            // The process exited between the owner-table snapshot and this
+            // lookup, or access is denied. Neither is fatal, but the reason
+            // must not be lost when the flow later falls back to direct pass.
+            LogWarningThrottled(
+                "process-info-unavailable",
+                $"Process metadata is unavailable for pid={pid}; the flow falls back to direct pass-through. " +
+                $"Reason: {ex.GetType().Name}: {ex.Message}");
             return null;
         }
     }
@@ -591,18 +703,30 @@ internal sealed class ProcessLookup
                 now + _processIdentityCacheTtl);
             return startTimeUtcTicks == expectedStartTimeUtcTicks;
         }
-        catch
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or NotSupportedException)
         {
             _processIdentityChecks.TryRemove(pid, out _);
+            LogWarningThrottled(
+                "process-identity-unavailable",
+                $"Process identity could not be validated for pid={pid}; the flow is treated as stale. " +
+                $"Reason: {ex.GetType().Name}: {ex.Message}");
             return false;
         }
     }
 
-    private static string? TryGetProcessImagePath(int pid)
+    private string? TryGetProcessImagePath(int pid, DateTimeOffset now, out string? error)
     {
+        error = null;
         var processHandle = OpenProcess(ProcessQueryLimitedInformation, false, pid);
         if (processHandle == IntPtr.Zero)
         {
+            var openError = Marshal.GetLastWin32Error();
+            error =
+                $"OpenProcess({ProcessQueryLimitedInformation}) failed: " +
+                $"{WinDivertErrorCatalog.SymbolFor(openError)} ({openError})";
+            LogWarningThrottled(
+                "process-image-open",
+                $"Process image path lookup could not open pid={pid}. {error}");
             return null;
         }
 
@@ -612,6 +736,10 @@ internal sealed class ProcessLookup
             var capacity = builder.Capacity;
             if (!QueryFullProcessImageName(processHandle, 0, builder, ref capacity))
             {
+                var queryError = Marshal.GetLastWin32Error();
+                error =
+                    $"QueryFullProcessImageName failed: " +
+                    $"{WinDivertErrorCatalog.SymbolFor(queryError)} ({queryError})";
                 return null;
             }
 
@@ -631,7 +759,7 @@ internal sealed class ProcessLookup
             var path = process.MainModule?.FileName;
             return string.IsNullOrWhiteSpace(path) ? null : path;
         }
-        catch
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or NotSupportedException)
         {
             return null;
         }
@@ -730,6 +858,52 @@ internal sealed class ProcessLookup
     }
 
     private sealed record CachedProcessInfo(ProcessInfo Process, DateTimeOffset ExpiresAt);
+
+    /// <summary>
+    /// One immutable TCP owner table set.
+    ///
+    /// The four dictionaries are built together and swapped in one
+    /// <see cref="Volatile.Write{T}(ref T, T)"/> so a reader either sees all four from
+    /// the same refresh or none of them. Mutating shared dictionaries under a lock
+    /// while readers walked them without one was the previous defect: a refresh during
+    /// a lookup could throw or return half-updated ownership.
+    /// </summary>
+    private sealed class TcpTableSnapshot
+    {
+        public static readonly TcpTableSnapshot Empty = new([], [], [], []);
+
+        public TcpTableSnapshot(
+            Dictionary<TcpSessionKey, int> owners,
+            Dictionary<UdpEndpointKey, int> localOwners,
+            Dictionary<ushort, int> portOwners,
+            Dictionary<UdpEndpointKey, int> listeners)
+        {
+            Owners = owners;
+            LocalOwners = localOwners;
+            PortOwners = portOwners;
+            Listeners = listeners;
+        }
+
+        public Dictionary<TcpSessionKey, int> Owners { get; }
+
+        public Dictionary<UdpEndpointKey, int> LocalOwners { get; }
+
+        public Dictionary<ushort, int> PortOwners { get; }
+
+        public Dictionary<UdpEndpointKey, int> Listeners { get; }
+    }
+
+    private sealed class UdpTableSnapshot
+    {
+        public static readonly UdpTableSnapshot Empty = new([]);
+
+        public UdpTableSnapshot(Dictionary<UdpEndpointKey, int> owners)
+        {
+            Owners = owners;
+        }
+
+        public Dictionary<UdpEndpointKey, int> Owners { get; }
+    }
 
     private sealed record ProcessIdentityCheck(
         long StartTimeUtcTicks,

@@ -39,6 +39,11 @@ internal static class Cli
             return 0;
         }
 
+        if (args.Any(a => string.Equals(a, "--diagnose-windivert", StringComparison.OrdinalIgnoreCase)))
+        {
+            return RunWinDivertDiagnostic(args);
+        }
+
         Console.WriteLine("ProxiFyre WinDivert relay");
 
         var configPath = GetConfigPath(args);
@@ -85,7 +90,7 @@ internal static class Cli
             await using var service = new RelayService(
                 logger.Info,
                 detailedLogging,
-                PrintTraffic,
+                consoleSink: PrintTraffic,
                 warningLog: logger.Warning);
             service.Start(configuration, configPath, cts.Token);
             logger.Info("Running. Press Ctrl+C to stop.");
@@ -98,7 +103,22 @@ internal static class Cli
             {
             }
 
+            var relayFault = service.Fault;
+            if (relayFault is not null)
+            {
+                logger.Error(
+                    $"Relay data plane failed: {relayFault.GetType().Name}: {relayFault.Message}",
+                    LogCategories.Relay,
+                    relayFault.ToString());
+                Console.Error.WriteLine($"FAIL: relay data plane failed: {relayFault.Message}");
+            }
+
             await service.StopAsync();
+            if (relayFault is not null)
+            {
+                return 1;
+            }
+
             return 0;
         }
         catch (Exception ex)
@@ -120,6 +140,69 @@ internal static class Cli
     public static string GetConfigPath(string[] args)
     {
         return Path.GetFullPath(GetOptionValue(args, "--config") ?? Path.Combine(AppContext.BaseDirectory, "app-config.json"));
+    }
+
+    private static int RunWinDivertDiagnostic(string[] args)
+    {
+        var nativeDirectory = GetOptionValue(args, "--native-directory");
+        var jsonPath = GetOptionValue(args, "--json");
+        var reportPath = GetOptionValue(args, "--report");
+        var probeOpen = !args.Any(a => string.Equals(a, "--no-open-probe", StringComparison.OrdinalIgnoreCase));
+
+        WinDivertDiagnosticReport report;
+        try
+        {
+            report = WinDivertNative.Inspect(nativeDirectory, probeOpen);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or EntryPointNotFoundException or WinDivertInitializationException)
+        {
+            Console.Error.WriteLine($"FAIL: diagnostic could not run: {ex.GetType().Name}: {ex.Message}");
+            return 1;
+        }
+
+        var text = report.ToPlainText();
+        Console.WriteLine(text);
+
+        if (!string.IsNullOrWhiteSpace(reportPath))
+        {
+            try
+            {
+                var fullReportPath = Path.GetFullPath(reportPath);
+                Directory.CreateDirectory(Path.GetDirectoryName(fullReportPath) ?? AppContext.BaseDirectory);
+                File.WriteAllText(fullReportPath, text, System.Text.Encoding.UTF8);
+                Console.WriteLine($"Diagnostic report: {fullReportPath}");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                Console.Error.WriteLine($"FAIL: could not write diagnostic report '{reportPath}': {ex.Message}");
+                return 1;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(jsonPath))
+        {
+            try
+            {
+                var fullJsonPath = Path.GetFullPath(jsonPath);
+                Directory.CreateDirectory(Path.GetDirectoryName(fullJsonPath) ?? AppContext.BaseDirectory);
+                File.WriteAllText(fullJsonPath, report.ToJson(), new System.Text.UTF8Encoding(false));
+                Console.WriteLine($"Diagnostic JSON: {fullJsonPath}");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                Console.Error.WriteLine($"FAIL: could not write diagnostic JSON '{jsonPath}': {ex.Message}");
+                return 1;
+            }
+        }
+
+        if (report.HasFailure)
+        {
+            Console.Error.WriteLine($"FAIL: {report.PrimaryFailure}");
+            return 1;
+        }
+
+        Console.WriteLine("PASS: WinDivert assets, native load and driver open succeeded.");
+        return 0;
     }
 
     private static string? GetOptionValue(string[] args, string optionName)
@@ -151,6 +234,7 @@ internal static class Cli
         Console.WriteLine("  ProxiFyre.exe --license-key <device-id>");
         Console.WriteLine("  ProxiFyre.exe --add-app <exe-or-path> [--config <path>]");
         Console.WriteLine("  ProxiFyre.exe --init-config [--config <path>]");
+        Console.WriteLine("  ProxiFyre.exe --diagnose-windivert [--native-directory <path>] [--json <path>] [--report <path>] [--no-open-probe]");
     }
 
     private static void PrintLicense(string deviceId)
