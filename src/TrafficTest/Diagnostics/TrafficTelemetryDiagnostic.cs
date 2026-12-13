@@ -1,4 +1,6 @@
 ﻿using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using ProxiFyre;
 
@@ -140,7 +142,48 @@ internal static class TrafficTelemetryDiagnostic
             _context.Check(
                 TrafficTelemetryServer.HasCurrentUserFullControl(probe.SafePipeHandle),
                 "pipe DACL grants the current user full control");
+
+            CheckDaclAuthenticationIsBinary();
             return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// GitHub's Windows runner executes as the built-in Administrator, whose
+        /// SID ends in RID 500. SDDL renders that account as the alias <c>LA</c>,
+        /// so a textual DACL check reports a missing grant that is in fact
+        /// present. These cases pin the binary SID comparison that replaced it.
+        /// </summary>
+        private void CheckDaclAuthenticationIsBinary()
+        {
+            var domainSid = WindowsIdentity.GetCurrent().User?.AccountDomainSid;
+            var administrator = domainSid is null
+                ? new SecurityIdentifier("S-1-5-21-100000000-200000000-300000000-500")
+                : new SecurityIdentifier(WellKnownSidType.AccountAdministratorSid, domainSid);
+            var otherUser = domainSid is null
+                ? new SecurityIdentifier("S-1-5-21-100000000-200000000-300000000-501")
+                : new SecurityIdentifier(WellKnownSidType.AccountGuestSid, domainSid);
+
+            var granted = BuildDescriptor(
+                $"O:BA G:BA D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{administrator.Value})");
+            _context.Check(
+                TrafficTelemetryServer.DaclGrantsFullControl(granted, administrator),
+                "a RID-500 grant is recognised even when SDDL abbreviates it as LA");
+            _context.Check(
+                !TrafficTelemetryServer.DaclGrantsFullControl(granted, otherUser),
+                "a grant for another user is not mistaken for the current user");
+
+            var denied = BuildDescriptor($"D:(D;;FA;;;{administrator.Value})(A;;FA;;;{administrator.Value})");
+            _context.Check(
+                !TrafficTelemetryServer.DaclGrantsFullControl(denied, administrator),
+                "an explicit deny for the current user overrides a later grant");
+        }
+
+        private static RawSecurityDescriptor BuildDescriptor(string sddl)
+        {
+            var security = new PipeSecurity();
+            security.SetSecurityDescriptorSddlForm(sddl);
+            var binary = security.GetSecurityDescriptorBinaryForm();
+            return new RawSecurityDescriptor(binary, 0);
         }
 
         private async Task SummaryAsync()

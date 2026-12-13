@@ -40,6 +40,7 @@ internal sealed class TrafficTelemetryServer : IDisposable
     private const uint LabelSecurityInformation = 0x00000010;
     private const uint KernelObject = 6;
     private const uint SddlRevision1 = 1;
+    private const int GenericAllMask = 0x10000000;
     private const int AnchorConnectTimeoutMilliseconds = 1000;
 
     private readonly Action<TrafficSummaryMessage> _onSnapshot;
@@ -151,8 +152,13 @@ internal sealed class TrafficTelemetryServer : IDisposable
 
                 if (!HasCurrentUserFullControl(anchor.SafePipeHandle))
                 {
+                    // Report the SID and the effective SDDL together: a bare
+                    // boolean leaves an operator unable to tell a genuinely
+                    // missing grant from a formatting difference.
+                    var currentUser = GetCurrentUserSecurityIdentifier().Value;
+                    var actualSddl = TryReadDaclSddl(anchor.SafePipeHandle) ?? "<unavailable>";
                     throw new InvalidOperationException(
-                        "The telemetry pipe DACL could not be verified.");
+                        $"The telemetry pipe DACL could not be verified for SID '{currentUser}' (SDDL: {actualSddl}).");
                 }
 
                 anchorClient = new NamedPipeClientStream(
@@ -262,11 +268,16 @@ internal sealed class TrafficTelemetryServer : IDisposable
         return server;
     }
 
-    private static string GetCurrentUserSid()
+    private static SecurityIdentifier GetCurrentUserSecurityIdentifier()
     {
         using var identity = WindowsIdentity.GetCurrent();
-        return identity.User?.Value
+        return identity.User
             ?? throw new InvalidOperationException("The current Windows identity has no user SID.");
+    }
+
+    private static string GetCurrentUserSid()
+    {
+        return GetCurrentUserSecurityIdentifier().Value;
     }
 
     /// <summary>
@@ -775,50 +786,184 @@ internal sealed class TrafficTelemetryServer : IDisposable
         }
     }
 
+    /// <summary>
+    /// Reports whether the pipe DACL grants the current user full control. This
+    /// is the startup gate for the security anchor.
+    /// </summary>
     internal static bool HasCurrentUserFullControl(SafePipeHandle pipeHandle)
     {
-        var user = GetCurrentUserSid();
-        var result = GetSecurityInfo(
-            pipeHandle.DangerousGetHandle(),
-            KernelObject,
-            DaclSecurityInformation,
-            out _,
-            out _,
-            out _,
-            out _,
-            out var descriptor);
-        if (result != 0 || descriptor == IntPtr.Zero)
-        {
-            return false;
-        }
+        return HasUserFullControl(pipeHandle, GetCurrentUserSecurityIdentifier());
+    }
 
+    /// <summary>
+    /// Reports whether the pipe DACL grants <paramref name="user"/> full control.
+    /// </summary>
+    /// <remarks>
+    /// The DACL is read as binary and matched by <see cref="SecurityIdentifier"/>
+    /// equality, never by SDDL text. Converting to SDDL abbreviates well-known
+    /// accounts, so the built-in Administrator (<c>RID 500</c>) is rendered as
+    /// <c>LA</c> and a textual search for its SID would report a missing grant
+    /// that is in fact present. That is the account GitHub's Windows runner
+    /// uses.
+    /// </remarks>
+    internal static bool HasUserFullControl(SafePipeHandle pipeHandle, SecurityIdentifier user)
+    {
+        ArgumentNullException.ThrowIfNull(user);
+
+        var added = false;
         try
         {
-            if (!ConvertSecurityDescriptorToStringSecurityDescriptor(
-                    descriptor,
-                    SddlRevision1,
-                    DaclSecurityInformation,
-                    out var sddl,
-                    out _))
+            pipeHandle.DangerousAddRef(ref added);
+            var result = GetSecurityInfo(
+                pipeHandle.DangerousGetHandle(),
+                KernelObject,
+                DaclSecurityInformation,
+                out _,
+                out _,
+                out _,
+                out _,
+                out var descriptor);
+            if (result != 0 || descriptor == IntPtr.Zero)
             {
                 return false;
             }
 
             try
             {
-                return Marshal.PtrToStringUni(sddl)?.Contains(
-                    $"FA;;;{user}",
-                    StringComparison.OrdinalIgnoreCase) == true;
+                return DaclGrantsFullControl(ReadSecurityDescriptor(descriptor), user);
             }
             finally
             {
-                _ = LocalFree(sddl);
+                _ = LocalFree(descriptor);
             }
         }
         finally
         {
-            _ = LocalFree(descriptor);
+            if (added)
+            {
+                pipeHandle.DangerousRelease();
+            }
         }
+    }
+
+    /// <summary>
+    /// Evaluates the discretionary ACL for one user. ACEs are applied in
+    /// canonical order, so a deny entry can veto a grant that appears later.
+    /// </summary>
+    internal static bool DaclGrantsFullControl(RawSecurityDescriptor descriptor, SecurityIdentifier user)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        ArgumentNullException.ThrowIfNull(user);
+
+        const int fullControl = (int)PipeAccessRights.FullControl;
+
+        if (descriptor.DiscretionaryAcl is not { } acl)
+        {
+            return false;
+        }
+
+        var granted = 0;
+        foreach (GenericAce ace in acl)
+        {
+            if (ace is not CommonAce common)
+            {
+                continue;
+            }
+
+            if ((common.AceFlags & AceFlags.InheritOnly) != 0)
+            {
+                continue;
+            }
+
+            if (!common.SecurityIdentifier.Equals(user))
+            {
+                continue;
+            }
+
+            // GENERIC_ALL is mapped into the specific rights by the object
+            // manager before the ACE is stored, but a hand-authored descriptor
+            // can still carry it.
+            var mask = common.AccessMask | (((common.AccessMask & GenericAllMask) != 0) ? fullControl : 0);
+            granted |= mask & fullControl;
+
+            if (common.AceQualifier == AceQualifier.AccessDenied)
+            {
+                return false;
+            }
+
+            if ((granted & fullControl) == fullControl)
+            {
+                return true;
+            }
+        }
+
+        return (granted & fullControl) == fullControl;
+    }
+
+    /// <summary>
+    /// Best-effort SDDL rendering of the pipe DACL, for failure messages only.
+    /// </summary>
+    private static string? TryReadDaclSddl(SafePipeHandle pipeHandle)
+    {
+        var added = false;
+        try
+        {
+            pipeHandle.DangerousAddRef(ref added);
+            var result = GetSecurityInfo(
+                pipeHandle.DangerousGetHandle(),
+                KernelObject,
+                DaclSecurityInformation,
+                out _,
+                out _,
+                out _,
+                out _,
+                out var descriptor);
+            if (result != 0 || descriptor == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (!ConvertSecurityDescriptorToStringSecurityDescriptor(
+                        descriptor,
+                        SddlRevision1,
+                        DaclSecurityInformation,
+                        out var sddl,
+                        out _))
+                {
+                    return null;
+                }
+
+                try
+                {
+                    return Marshal.PtrToStringUni(sddl);
+                }
+                finally
+                {
+                    _ = LocalFree(sddl);
+                }
+            }
+            finally
+            {
+                _ = LocalFree(descriptor);
+            }
+        }
+        finally
+        {
+            if (added)
+            {
+                pipeHandle.DangerousRelease();
+            }
+        }
+    }
+
+    private static RawSecurityDescriptor ReadSecurityDescriptor(IntPtr descriptor)
+    {
+        var length = checked((int)GetSecurityDescriptorLength(descriptor));
+        var binary = new byte[length];
+        Marshal.Copy(descriptor, binary, 0, length);
+        return new RawSecurityDescriptor(binary, 0);
     }
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -869,6 +1014,9 @@ internal sealed class TrafficTelemetryServer : IDisposable
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr memory);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint GetSecurityDescriptorLength(IntPtr securityDescriptor);
 
     public void Dispose()
     {
